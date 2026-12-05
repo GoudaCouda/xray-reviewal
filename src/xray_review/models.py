@@ -149,3 +149,18 @@ class VHSResult:
     method_note: str
 
 
+@dataclass(frozen=True)
+class AnnotationSpec:
+    """Publication annotation overlay defined in full-resolution source DICOM coordinates."""
+
+    kind: Literal["circle", "ellipse", "box", "arrow", "caliper", "label"]
+    points: list[tuple[float, float]]
+    radius: float | None = None
+    rx: float | None = None
+    ry: float | None = None
+    text: str | None = None
+    color: str = "#00E5FF"
+    thickness: int = 3
+
+
+
