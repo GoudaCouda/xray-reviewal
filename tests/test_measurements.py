@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import math
+
+import pytest
+
+from xray_review.measurements import compute_vhs, measure_distance, measure_ratio
+from xray_review.models import SpacingInfo
+
+
+def test_anisotropic_and_missing_pixel_spacing():
+    # row_mm = 0.2 (Y), col_mm = 0.1 (X) -> delta_x=100 -> 10mm, delta_y=50 -> 10mm -> hypot = sqrt(200)
+    aniso = SpacingInfo(row_mm=0.2, col_mm=0.1, source="PixelSpacing", magnification_caveat=None)
+    d = measure_distance((10, 20), (110, 70), aniso)
+    assert d.distance_mm == pytest.approx(math.hypot(10.0, 10.0))
+    assert d.caveat is None
+
+    missing = SpacingInfo(row_mm=None, col_mm=None, source="none", magnification_caveat=None)
+    d_none = measure_distance((0, 0), (30, 40), missing)
+    assert d_none.distance_px == pytest.approx(50.0)
+    assert d_none.distance_mm is None
+    assert "spacing" in (d_none.caveat or "").lower()
+
+    ratio = measure_ratio((0, 0), (50, 0), (0, 0), (100, 0), aniso, label="trachea_ratio")
+    assert ratio.ratio == pytest.approx(0.5)
+    assert ratio.label == "trachea_ratio"
+
+
+def test_compute_vhs_curved_vertebral_landmarks():
+    spacing = SpacingInfo(row_mm=0.139, col_mm=0.139, source="ImagerPixelSpacing", magnification_caveat="mag")
+    # 12 vertebral landmarks spaced 100 px apart along X (T4..T15)
+    spine = [(float(i * 100), 200.0) for i in range(13)]
+    # Long axis = 560 px (5.6 v), Short axis = 420 px (4.2 v) -> VHS = 9.8 v
+    res = compute_vhs(
+        long_p1=(500, 300),
+        long_p2=(500, 860),
+        short_p1=(300, 550),
+        short_p2=(720, 550),
+        spine_points=spine,
+        spacing=spacing,
+    )
+    assert res.long_axis_v == pytest.approx(5.6, abs=0.02)
+    assert res.short_axis_v == pytest.approx(4.2, abs=0.02)
+    assert res.vhs == pytest.approx(9.8, abs=0.03)

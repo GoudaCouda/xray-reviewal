@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import math
+
+from xray_review.models import DistanceResult, RatioResult, SpacingInfo, VHSResult
+
+
+def measure_distance(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    spacing: SpacingInfo,
+) -> DistanceResult:
+    """Measure Euclidean distance in source pixels and calibrated mm (if spacing exists)."""
+    dx = float(p2[0]) - float(p1[0])
+    dy = float(p2[1]) - float(p1[1])
+    dist_px = math.hypot(dx, dy)
+
+    if spacing.row_mm is not None and spacing.col_mm is not None:
+        dist_mm = math.hypot(dx * spacing.col_mm, dy * spacing.row_mm)
+        caveat = spacing.magnification_caveat
+    else:
+        dist_mm = None
+        caveat = spacing.magnification_caveat or (
+            "No PixelSpacing or ImagerPixelSpacing tag present; distance is in pixels only."
+        )
+
+    return DistanceResult(
+        p1=(float(p1[0]), float(p1[1])),
+        p2=(float(p2[0]), float(p2[1])),
+        dx_px=dx,
+        dy_px=dy,
+        distance_px=dist_px,
+        distance_mm=dist_mm,
+        spacing_source=spacing.source,
+        caveat=caveat,
+    )
+
+
+def measure_ratio(
+    num_p1: tuple[float, float],
+    num_p2: tuple[float, float],
+    den_p1: tuple[float, float],
+    den_p2: tuple[float, float],
+    spacing: SpacingInfo,
+    label: str = "ratio",
+) -> RatioResult:
+    """Compute a magnification-invariant ratio between two linear segments."""
+    num = measure_distance(num_p1, num_p2, spacing)
+    den = measure_distance(den_p1, den_p2, spacing)
+    if den.distance_px <= 0.0:
+        raise ValueError("Denominator segment length must be > 0.")
+
+    if num.distance_mm is not None and den.distance_mm is not None and den.distance_mm > 0.0:
+        ratio = num.distance_mm / den.distance_mm
+    else:
+        ratio = num.distance_px / den.distance_px
+
+    return RatioResult(
+        numerator_px=num.distance_px,
+        denominator_px=den.distance_px,
+        numerator_mm=num.distance_mm,
+        denominator_mm=den.distance_mm,
+        ratio=ratio,
+        label=label,
+    )
+
+
+def _segment_len(p1: tuple[float, float], p2: tuple[float, float], spacing: SpacingInfo) -> float:
+    d = measure_distance(p1, p2, spacing)
+    return d.distance_mm if d.distance_mm is not None else d.distance_px
+
+
+def _length_to_vertebral_units(length: float, cumulative_verts: list[float]) -> float:
+    if length <= 0.0:
+        return 0.0
+    for idx in range(1, len(cumulative_verts)):
+        if length <= cumulative_verts[idx]:
+            prev = cumulative_verts[idx - 1]
+            span = cumulative_verts[idx] - prev
+            frac = (length - prev) / span if span > 0.0 else 0.0
+            return (idx - 1) + frac
+    mean_unit = cumulative_verts[-1] / float(len(cumulative_verts) - 1)
+    extra = (length - cumulative_verts[-1]) / mean_unit if mean_unit > 0.0 else 0.0
+    return (len(cumulative_verts) - 1) + extra
+
+
+def compute_vhs(
+    *,
+    long_p1: tuple[float, float],
+    long_p2: tuple[float, float],
+    short_p1: tuple[float, float],
+    short_p2: tuple[float, float],
+    spine_points: list[tuple[float, float]],
+    spacing: SpacingInfo,
+    n_vertebrae: float = 1.0,
+) -> VHSResult:
+    """Compute Buchanan Vertebral Heart Score (VHS) from cardiac axes and T4+ spine landmarks."""
+    if len(spine_points) < 2:
+        raise ValueError("spine_points must contain at least 2 landmarks.")
+
+    long_len = _segment_len(long_p1, long_p2, spacing)
+    short_len = _segment_len(short_p1, short_p2, spacing)
+
+    if len(spine_points) == 2:
+        if n_vertebrae <= 0.0:
+            raise ValueError("n_vertebrae must be > 0.")
+        span_len = _segment_len(spine_points[0], spine_points[1], spacing)
+        unit = span_len / float(n_vertebrae)
+        if unit <= 0.0:
+            raise ValueError("Reference vertebral span length must be > 0.")
+        long_v = long_len / unit
+        short_v = short_len / unit
+        note = (
+            f"Normalized against a {n_vertebrae:g}-vertebra reference span starting at T4; "
+            "magnification-invariant."
+        )
+    else:
+        cumulative = [0.0]
+        for a, b in zip(spine_points[:-1], spine_points[1:]):
+            cumulative.append(cumulative[-1] + _segment_len(a, b, spacing))
+        unit = cumulative[1]
+        if cumulative[-1] <= 0.0:
+            raise ValueError("Total spine landmark arc length must be > 0.")
+        long_v = _length_to_vertebral_units(long_len, cumulative)
+        short_v = _length_to_vertebral_units(short_len, cumulative)
+        note = (
+            f"Piecewise Buchanan VHS along {len(spine_points) - 1} thoracic vertebral segments "
+            "starting at T4; magnification-invariant."
+        )
+
+    return VHSResult(
+        long_axis_mm_or_px=long_len,
+        short_axis_mm_or_px=short_len,
+        t4_vertebra_unit_mm_or_px=unit,
+        long_axis_v=long_v,
+        short_axis_v=short_v,
+        vhs=long_v + short_v,
+        method_note=note,
+    )

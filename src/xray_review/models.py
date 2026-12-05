@@ -109,3 +109,43 @@ class RenderResult:
     scale_y: float
     roi_stats: ROIStats
 
+
+@dataclass(frozen=True)
+class DistanceResult:
+    """Point-to-point radiographic measurement in pixels and detector-plane mm."""
+
+    p1: tuple[float, float]
+    p2: tuple[float, float]
+    dx_px: float
+    dy_px: float
+    distance_px: float
+    distance_mm: float | None
+    spacing_source: str
+    caveat: str | None
+
+
+@dataclass(frozen=True)
+class RatioResult:
+    """Magnification-invariant ratio between two linear measurements."""
+
+    numerator_px: float
+    denominator_px: float
+    numerator_mm: float | None
+    denominator_mm: float | None
+    ratio: float
+    label: str
+
+
+@dataclass(frozen=True)
+class VHSResult:
+    """Buchanan Vertebral Heart Score (VHS) expressed in thoracic vertebral body units."""
+
+    long_axis_mm_or_px: float
+    short_axis_mm_or_px: float
+    t4_vertebra_unit_mm_or_px: float
+    long_axis_v: float
+    short_axis_v: float
+    vhs: float
+    method_note: str
+
+
