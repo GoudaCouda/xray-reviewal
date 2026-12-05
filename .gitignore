@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.xray_cache/
+mitm_mcp_traffic.db
+xrays/
+reports/
+sessions/
