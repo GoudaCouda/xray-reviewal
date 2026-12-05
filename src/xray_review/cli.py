@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import typer
+from PIL import ImageColor
+
+from xray_review.annotations import render_annotated_figure, render_side_by_side
+from xray_review.dicom_io import discover_study, load_dicom_view
+from xray_review.measurements import compute_vhs, measure_distance, measure_ratio
+from xray_review.models import AnnotationSpec, CropBox, RenderParams
+from xray_review.rendering import render_dicom_view
+from xray_review.reporting import build_html_report
+
+app = typer.Typer(
+    name="xray",
+    help="Iterative 16-bit DICOM veterinary radiology review CLI.",
+    no_args_is_help=True,
+)
+
+
+def _json_out(payload: dict[str, Any]) -> None:
+    typer.echo(json.dumps(payload, indent=2, default=str))
+
+
+def _parse_crop(crop_str: str | None) -> CropBox | None:
+    if not crop_str:
+        return None
+    parts = [int(float(p.strip())) for p in crop_str.split(",")]
+    if len(parts) != 4:
+        raise typer.BadParameter("--crop must be x,y,w,h")
+    return CropBox(*parts)
+
+
+def _parse_point(pt_str: str) -> tuple[float, float]:
+    parts = [float(p.strip()) for p in pt_str.split(",")]
+    if len(parts) != 2:
+        raise typer.BadParameter(f"Point must be x,y (got {pt_str!r})")
+    return (parts[0], parts[1])
+
+
+def _parse_segment(seg_str: str) -> tuple[tuple[float, float], tuple[float, float]]:
+    parts = [float(p.strip()) for p in seg_str.split(",")]
+    if len(parts) != 4:
+        raise typer.BadParameter(f"Segment must be x1,y1,x2,y2 (got {seg_str!r})")
+    return (parts[0], parts[1]), (parts[2], parts[3])
+
+
+def _split_coords_label_color(raw: str, expected_nums: int, default_color: str = "#00E5FF") -> tuple[list[float], str | None, str]:
+    if ":" in raw:
+        coords_part, rest = raw.split(":", 1)
+    else:
+        coords_part, rest = raw, ""
+
+    nums = [float(x.strip()) for x in coords_part.split(",")]
+    if len(nums) != expected_nums:
+        raise typer.BadParameter(f"Expected {expected_nums} comma-separated numbers in {raw!r}")
+
+    label: str | None = None
+    color = default_color
+    if rest:
+        if ":" in rest:
+            maybe_label, maybe_color = rest.rsplit(":", 1)
+            try:
+                ImageColor.getrgb(maybe_color.strip())
+                label = maybe_label.strip() or None
+                color = maybe_color.strip()
+            except ValueError:
+                label = rest.strip() or None
+        else:
+            try:
+                ImageColor.getrgb(rest.strip())
+                color = rest.strip()
+            except ValueError:
+                label = rest.strip() or None
+    return nums, label, color
+
+
+@app.command("inspect")
+def inspect_cmd(
+    target: Path = typer.Argument(..., help="Study directory or single .dcm file."),
+    out_dir: Path = typer.Option(Path("sessions/inspect"), "--out-dir", help="Directory for gridded survey PNGs."),
+    chart: Optional[Path] = typer.Option(None, "--chart", help="Optional clinical chart file or directory."),
+    survey: bool = typer.Option(True, "--survey/--no-survey", help="Render full-study gridded survey PNGs."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Inspect DICOM metadata, spacing, percentiles, chart paths, and render survey PNGs."""
+    dcms, charts = discover_study(target, chart_path=chart)
+    if not dcms:
+        typer.echo(f"No .dcm files found under {target}", err=True)
+        raise typer.Exit(code=1)
+
+    views_out: list[dict[str, Any]] = []
+    patient_summary: dict[str, Any] = {}
+    survey_dir = out_dir / "survey"
+
+    for idx, dcm_path in enumerate(dcms, start=1):
+        loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+        meta = loaded.meta
+        if not patient_summary:
+            patient_summary = {
+                "patient_name": meta.patient_name,
+                "patient_id": meta.patient_id,
+                "patient_dob": meta.patient_dob,
+                "patient_sex": meta.patient_sex,
+                "patient_weight_kg": meta.patient_weight_kg,
+                "species": meta.species,
+                "study_date": meta.study_date,
+            }
+
+        survey_png: str | None = None
+        if survey:
+            png_path = survey_dir / f"{idx:02d}_{meta.view_id}.png"
+            render_dicom_view(loaded, png_path, RenderParams(preset="survey", grid=True))
+            survey_png = str(png_path)
+
+        views_out.append(
+            {
+                "view_id": meta.view_id,
+                "view_name": meta.view_name,
+                "dcm_path": str(meta.dcm_path),
+                "width": meta.width,
+                "height": meta.height,
+                "bits_stored": meta.bits_stored,
+                "photometric": meta.photometric,
+                "kvp": meta.kvp,
+                "spacing": asdict(meta.spacing),
+                "intensity_percentiles": meta.intensity_percentiles,
+                "survey_png": survey_png,
+            }
+        )
+
+    _json_out(
+        {
+            "patient": patient_summary,
+            "views": views_out,
+            "discovered_charts": [str(p) for p in charts],
+        }
+    )
+
+
+@app.command("render")
+def render_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    out: Path = typer.Option(..., "--out", help="Output lossless PNG path."),
+    crop: Optional[str] = typer.Option(None, "--crop", help="Source crop x,y,w,h."),
+    wc: Optional[float] = typer.Option(None, "--wc", help="Explicit window center."),
+    ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
+    pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
+    pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+        None, "--preset", help="Windowing preset."
+    ),
+    clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit (0 disables)."),
+    gamma: float = typer.Option(1.0, "--gamma", help="Gamma correction."),
+    invert: bool = typer.Option(False, "--invert", help="Invert grayscale (bone-black)."),
+    colormap: Literal["none", "bone", "inferno", "viridis", "turbo"] = typer.Option(
+        "none", "--colormap", help="Optional false-color map."
+    ),
+    zoom: float = typer.Option(1.0, "--zoom", help="Zoom scale factor."),
+    max_dim: Optional[int] = typer.Option(2200, "--max-dim", help="Max output dimension."),
+    grid: bool = typer.Option(True, "--grid/--no-grid", help="Overlay source-pixel coordinate grid."),
+    grid_step: Optional[int] = typer.Option(None, "--grid-step", help="Grid spacing in source pixels."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Render a 16-bit DICOM view or crop to a lossless 8-bit PNG."""
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    params = RenderParams(
+        crop=_parse_crop(crop),
+        window_center=wc,
+        window_width=ww,
+        pmin=pmin,
+        pmax=pmax,
+        preset=preset,
+        clahe_clip=clahe,
+        gamma=gamma,
+        invert=invert,
+        colormap=colormap,
+        zoom=zoom,
+        max_dim=max_dim,
+        grid=grid,
+        grid_step=grid_step,
+    )
+    res = render_dicom_view(loaded, out, params)
+    _json_out(asdict(res))
+
+
+@app.command("measure")
+def measure_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    p1: Optional[str] = typer.Option(None, "--p1", help="Start point x,y."),
+    p2: Optional[str] = typer.Option(None, "--p2", help="End point x,y."),
+    den_p1: Optional[str] = typer.Option(None, "--den-p1", help="Denominator start x,y."),
+    den_p2: Optional[str] = typer.Option(None, "--den-p2", help="Denominator end x,y."),
+    label: str = typer.Option("ratio", "--label", help="Ratio label."),
+    vhs_long: Optional[str] = typer.Option(None, "--vhs-long", help="Cardiac long axis x1,y1,x2,y2."),
+    vhs_short: Optional[str] = typer.Option(None, "--vhs-short", help="Cardiac short axis x1,y1,x2,y2."),
+    vhs_spine: Optional[str] = typer.Option(None, "--vhs-spine", help="T4+ vertebral landmarks x1,y1;x2,y2;..."),
+    vhs_vertebrae: float = typer.Option(1.0, "--vhs-vertebrae", help="Vertebra count when 2 spine points given."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Compute calibrated distance, anatomical ratio, and/or Buchanan VHS."""
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    out: dict[str, Any] = {"view_id": loaded.meta.view_id}
+
+    if p1 and p2:
+        pt1 = _parse_point(p1)
+        pt2 = _parse_point(p2)
+        out["distance"] = asdict(measure_distance(pt1, pt2, loaded.meta.spacing))
+        if den_p1 and den_p2:
+            out["ratio"] = asdict(
+                measure_ratio(pt1, pt2, _parse_point(den_p1), _parse_point(den_p2), loaded.meta.spacing, label=label)
+            )
+
+    if vhs_long and vhs_short and vhs_spine:
+        lp1, lp2 = _parse_segment(vhs_long)
+        sp1, sp2 = _parse_segment(vhs_short)
+        spine_pts = [_parse_point(item) for item in vhs_spine.split(";") if item.strip()]
+        out["vhs"] = asdict(
+            compute_vhs(
+                long_p1=lp1,
+                long_p2=lp2,
+                short_p1=sp1,
+                short_p2=sp2,
+                spine_points=spine_pts,
+                spacing=loaded.meta.spacing,
+                n_vertebrae=vhs_vertebrae,
+            )
+        )
+
+    if len(out) == 1:
+        typer.echo("Provide --p1/--p2 and/or --vhs-long/--vhs-short/--vhs-spine.", err=True)
+        raise typer.Exit(code=2)
+
+    _json_out(out)
+
+
+@app.command("annotate")
+def annotate_cmd(
+    dcm_path: Optional[Path] = typer.Argument(None, help="Source .dcm file (optional with --side-by-side)."),
+    out: Path = typer.Option(..., "--out", help="Output clean publication PNG path."),
+    crop: Optional[str] = typer.Option(None, "--crop", help="Source crop x,y,w,h."),
+    wc: Optional[float] = typer.Option(None, "--wc", help="Explicit window center."),
+    ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
+    pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
+    pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+        None, "--preset", help="Windowing preset."
+    ),
+    clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit."),
+    gamma: float = typer.Option(1.0, "--gamma", help="Gamma correction."),
+    invert: bool = typer.Option(False, "--invert", help="Invert grayscale."),
+    colormap: Literal["none", "bone", "inferno", "viridis", "turbo"] = typer.Option("none", "--colormap"),
+    zoom: float = typer.Option(1.0, "--zoom", help="Zoom scale factor."),
+    max_dim: Optional[int] = typer.Option(2200, "--max-dim", help="Max output dimension."),
+    circle: list[str] = typer.Option([], "--circle", help="cx,cy,r[:label[:color]]"),
+    ellipse: list[str] = typer.Option([], "--ellipse", help="cx,cy,rx,ry[:label[:color]]"),
+    box: list[str] = typer.Option([], "--box", help="x1,y1,x2,y2[:label[:color]]"),
+    arrow: list[str] = typer.Option([], "--arrow", help="tail_x,tail_y,tip_x,tip_y[:label[:color]]"),
+    caliper: list[str] = typer.Option([], "--caliper", help="x1,y1,x2,y2[:label[:color]]"),
+    label: list[str] = typer.Option([], "--label", help="x,y,text[:color]"),
+    spec_json: Optional[str] = typer.Option(None, "--spec-json", help="JSON list or path to JSON of AnnotationSpecs."),
+    scale_bar_mm: Optional[float] = typer.Option(None, "--scale-bar-mm", help="Draw mm scale bar."),
+    title: Optional[str] = typer.Option(None, "--title", help="Optional corner figure title."),
+    side_by_side: Optional[str] = typer.Option(
+        None, "--side-by-side", help="Comma-separated panel1.png::Caption1,panel2.png::Caption2"
+    ),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Render a clean, visually verifiable annotated reference figure or side-by-side panel."""
+    if side_by_side:
+        panels: list[tuple[Path, str]] = []
+        for entry in side_by_side.split(","):
+            if "::" in entry:
+                p_str, cap = entry.split("::", 1)
+            else:
+                p_str, cap = entry, ""
+            panels.append((Path(p_str.strip()), cap.strip()))
+        out_path = render_side_by_side(panels, out)
+        _json_out({"output_path": str(out_path), "panels": len(panels)})
+        return
+
+    if dcm_path is None:
+        typer.echo("Provide dcm_path unless --side-by-side is specified.", err=True)
+        raise typer.Exit(code=2)
+
+    specs: list[AnnotationSpec] = []
+    for item in circle:
+        nums, text, color = _split_coords_label_color(item, 3)
+        specs.append(AnnotationSpec(kind="circle", points=[(nums[0], nums[1])], radius=nums[2], text=text, color=color))
+    for item in ellipse:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="ellipse", points=[(nums[0], nums[1])], rx=nums[2], ry=nums[3], text=text, color=color))
+    for item in box:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="box", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in arrow:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="arrow", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in caliper:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="caliper", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in label:
+        parts = item.split(",", 2)
+        if len(parts) < 3:
+            raise typer.BadParameter(f"--label must be x,y,text[:color] (got {item!r})")
+        lx, ly = float(parts[0].strip()), float(parts[1].strip())
+        rest = parts[2]
+        text_val, color = rest, "#00E5FF"
+        if ":" in rest:
+            maybe_t, maybe_c = rest.rsplit(":", 1)
+            try:
+                ImageColor.getrgb(maybe_c.strip())
+                text_val, color = maybe_t, maybe_c.strip()
+            except ValueError:
+                pass
+        specs.append(AnnotationSpec(kind="label", points=[(lx, ly)], text=text_val.strip(), color=color))
+
+    if spec_json:
+        raw_json = Path(spec_json).read_text(encoding="utf-8") if Path(spec_json).is_file() else spec_json
+        for obj in json.loads(raw_json):
+            specs.append(
+                AnnotationSpec(
+                    kind=obj["kind"],
+                    points=[tuple(pt) for pt in obj["points"]],
+                    radius=obj.get("radius"),
+                    rx=obj.get("rx"),
+                    ry=obj.get("ry"),
+                    text=obj.get("text"),
+                    color=obj.get("color", "#00E5FF"),
+                    thickness=int(obj.get("thickness", 3)),
+                )
+            )
+
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    params = RenderParams(
+        crop=_parse_crop(crop),
+        window_center=wc,
+        window_width=ww,
+        pmin=pmin,
+        pmax=pmax,
+        preset=preset,
+        clahe_clip=clahe,
+        gamma=gamma,
+        invert=invert,
+        colormap=colormap,
+        zoom=zoom,
+        max_dim=max_dim,
+        grid=False,
+    )
+    res = render_annotated_figure(
+        loaded,
+        out,
+        params,
+        specs,
+        scale_bar_mm=scale_bar_mm,
+        title=title,
+    )
+    _json_out(asdict(res))
+
+
+@app.command("report")
+def report_cmd(
+    markdown_path: Path = typer.Argument(..., help="Path to Markdown radiology report."),
+    out: Optional[Path] = typer.Option(None, "--out", help="Output HTML path (defaults to <report>.html)."),
+    study: Optional[Path] = typer.Option(None, "--study", help="Optional study directory to include DICOM summary table."),
+    title: Optional[str] = typer.Option(None, "--title", help="Optional HTML document title."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Compile a Markdown radiology report + local PNG figures into self-contained HTML."""
+    views_meta = None
+    if study is not None:
+        dcms, _ = discover_study(study)
+        views_meta = [load_dicom_view(d, cache_dir=cache_dir).meta for d in dcms]
+
+    html_path = build_html_report(markdown_path, out, views_meta=views_meta, title=title)
+    _json_out({"markdown_path": str(markdown_path), "html_path": str(html_path)})

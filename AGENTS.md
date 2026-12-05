@@ -1,0 +1,18 @@
+# Repository Guidelines (`xray-reviewal`)
+
+This repository provides an iterative 16-bit DICOM veterinary radiology review CLI (`uv run xray ...`) and workflow skill (`.agents/skills/xray-review/SKILL.md`).
+
+## Core Rules
+- **Source `.dcm` files under `xrays/` are strictly read-only.** Never modify, overwrite, or resave them.
+- **Always render from 16-bit source:** Use `uv run xray render` or `uv run xray annotate` against the `.dcm` file (backed by `.xray_cache/`), never by re-processing an exported 8-bit PNG.
+- **Unified source-pixel coordinates:** All `--crop`, `measure`, and `annotate` `(x, y)` coordinates use full-resolution source DICOM pixel coordinates (`0..width`, `0..height`). Read coordinates directly from gridded working PNGs.
+- **Verify every report figure visually:** Inspect every `figures/*.png` via `read_file` before compiling `report.html`.
+- **Keep patient data private:** `xrays/`, `reports/`, `sessions/`, and `.xray_cache/` are git-ignored. Never force-add patient files.
+
+## Commands
+- Run test suite: `uv run pytest -v`
+- Inspect study: `uv run xray inspect <study_dir> --out-dir sessions/<run>`
+- Render working crop: `uv run xray render <dcm> --out <png> --crop x,y,w,h --preset lung --clahe 2.0`
+- Measure / VHS: `uv run xray measure <dcm> --p1 x1,y1 --p2 x2,y2`
+- Annotate figure: `uv run xray annotate <dcm> --out <png> --crop x,y,w,h --circle cx,cy,r:Label:#00E5FF`
+- Compile HTML report: `uv run xray report reports/<Patient>/<Date>/report.md --study <study_dir>`
