@@ -39,25 +39,40 @@ def _clamp_crop(crop: CropBox | None, width: int, height: int) -> CropBox:
 
 
 def _resolve_window(roi: np.ndarray, params: RenderParams) -> tuple[float, float]:
+    if (params.window_center is None) != (params.window_width is None):
+        raise ValueError("Both window_center and window_width must be provided together.")
     if params.window_center is not None and params.window_width is not None:
         half = max(params.window_width, 1.0) / 2.0
         return params.window_center - half, params.window_center + half
 
+    if (params.pmin is None) != (params.pmax is None):
+        raise ValueError("Both pmin and pmax must be provided together.")
     if params.pmin is not None and params.pmax is not None:
+        if params.pmin >= params.pmax:
+            raise ValueError("pmin must be strictly less than pmax.")
         low, high = np.percentile(roi, [params.pmin, params.pmax])
         return float(low), float(max(high, low + 1.0))
 
     preset = params.preset or "survey"
     p_low, p_high = _PRESET_PERCENTILES[preset]
     if preset != "survey" and roi.size >= 64:
-        # Exclude unexposed/collimator dark floor if the ROI contains a wide background plateau
-        p5 = float(np.percentile(roi, 5.0))
-        p95 = float(np.percentile(roi, 95.0))
-        if p95 > p5 + 1.0:
-            fg = roi[roi > p5]
-            if fg.size >= 32:
-                low, high = np.percentile(fg, [p_low, p_high])
-                return float(low), float(max(high, low + 1.0))
+        # Detect bimodal dark air/collimator plateau via Otsu threshold so tight tissue crops are never trimmed
+        r_min, r_max = float(roi.min()), float(roi.max())
+        if r_max > r_min + 1.0:
+            scaled = np.clip((roi - np.float32(r_min)) / np.float32(r_max - r_min) * 255.0, 0, 255).astype(np.uint8)
+            otsu_u8, _ = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            t_otsu = r_min + (float(otsu_u8) / 255.0) * (r_max - r_min)
+            low_mask = roi <= t_otsu
+            low_frac = float(low_mask.mean())
+            if 0.12 <= low_frac <= 0.85:
+                bg = roi[low_mask]
+                fg = roi[~low_mask]
+                std_low = float(bg.std())
+                mean_gap = float(fg.mean()) - float(bg.mean())
+                p_span = float(np.percentile(roi, 95.0) - np.percentile(roi, 5.0))
+                if std_low < 0.10 * max(p_span, 1.0) and mean_gap > 3.5 * max(std_low, 1.0):
+                    low, high = np.percentile(fg, [p_low, p_high])
+                    return float(low), float(max(high, low + 1.0))
 
     low, high = np.percentile(roi, [p_low, p_high])
     return float(low), float(max(high, low + 1.0))
@@ -118,6 +133,15 @@ def render_view_to_array(
     params: RenderParams,
 ) -> tuple[np.ndarray, CropBox, ROIStats, float, float]:
     """Render a 16-bit view crop to an 8-bit RGB array without coordinate rulers."""
+    if params.gamma <= 0.0:
+        raise ValueError("gamma must be > 0.")
+    if params.zoom <= 0.0:
+        raise ValueError("zoom must be > 0.")
+    if params.clahe_clip < 0.0:
+        raise ValueError("clahe_clip must be >= 0.")
+    if params.clahe_grid < 1:
+        raise ValueError("clahe_grid must be >= 1.")
+
     crop = _clamp_crop(params.crop, view.meta.width, view.meta.height)
     roi = view.pixels[crop.y : crop.y + crop.h, crop.x : crop.x + crop.w]
 
@@ -160,7 +184,7 @@ def render_view_to_array(
 
     target_w = max(1, int(round(crop.w * params.zoom)))
     target_h = max(1, int(round(crop.h * params.zoom)))
-    if params.max_dim is not None and max(target_w, target_h) > params.max_dim:
+    if params.max_dim is not None and params.max_dim > 0 and max(target_w, target_h) > params.max_dim:
         factor = params.max_dim / float(max(target_w, target_h))
         target_w = max(1, int(round(target_w * factor)))
         target_h = max(1, int(round(target_h * factor)))

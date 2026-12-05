@@ -42,3 +42,16 @@ def test_compute_vhs_curved_vertebral_landmarks():
     assert res.long_axis_v == pytest.approx(5.6, abs=0.02)
     assert res.short_axis_v == pytest.approx(4.2, abs=0.02)
     assert res.vhs == pytest.approx(9.8, abs=0.03)
+
+
+def test_duplicate_vhs_spine_landmarks_raise_value_error():
+    spacing = SpacingInfo(row_mm=0.139, col_mm=0.139, source="ImagerPixelSpacing", magnification_caveat="mag")
+    with pytest.raises(ValueError, match="distinct"):
+        compute_vhs(
+            long_p1=(500, 300),
+            long_p2=(500, 700),
+            short_p1=(300, 500),
+            short_p2=(600, 500),
+            spine_points=[(100, 200), (100, 200), (200, 200)],
+            spacing=spacing,
+        )

@@ -32,6 +32,41 @@ def test_monochrome1_normalized_to_bright_bone(tmp_path):
     dcm = make_synthetic_dcm(tmp_path / "m1.dcm", raw, photometric="MONOCHROME1")
     loaded = load_dicom_view(dcm, cache_dir=tmp_path / "cache")
     assert loaded.pixels[0, 0] > loaded.pixels[0, 1]
+    # Header WindowCenter was 32768 in [100..40000]; inverted WC = (100+40000) - 32768 = 7332
+    assert loaded.meta.window_center == pytest.approx(7332.0)
+
+
+def test_rgb_secondary_capture_dicom_converted_to_2d_luminance(tmp_path):
+    import pydicom
+    from pydicom.dataset import FileDataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
+
+    path = tmp_path / "rgb_sc.dcm"
+    rgb = np.zeros((40, 60, 3), dtype=np.uint8)
+    rgb[:, :30, 0] = 200
+    fm = FileMetaDataset()
+    fm.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
+    fm.MediaStorageSOPInstanceUID = generate_uid()
+    fm.TransferSyntaxUID = ExplicitVRLittleEndian
+    fm.ImplementationClassUID = generate_uid()
+    ds = FileDataset(str(path), {}, file_meta=fm, preamble=b"\x00" * 128)
+    ds.SOPClassUID = fm.MediaStorageSOPClassUID
+    ds.SOPInstanceUID = fm.MediaStorageSOPInstanceUID
+    ds.Modality = "OT"
+    ds.Rows, ds.Columns = 40, 60
+    ds.SamplesPerPixel = 3
+    ds.PhotometricInterpretation = "RGB"
+    ds.PlanarConfiguration = 0
+    ds.BitsAllocated = 8
+    ds.BitsStored = 8
+    ds.HighBit = 7
+    ds.PixelRepresentation = 0
+    ds.PixelData = rgb.tobytes()
+    pydicom.dcmwrite(path, ds, enforce_file_format=True)
+
+    loaded = load_dicom_view(path, cache_dir=tmp_path / "cache")
+    assert loaded.pixels.shape == (40, 60)
+    assert loaded.pixels[10, 10] > loaded.pixels[10, 50]
 
 
 def test_discover_study_finds_parent_and_study_charts(tmp_path):

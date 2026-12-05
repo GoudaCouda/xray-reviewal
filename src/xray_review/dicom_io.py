@@ -113,8 +113,17 @@ def load_dicom_view(dcm_path: Path, cache_dir: Path = Path(".xray_cache")) -> Lo
 
     ds = pydicom.dcmread(dcm_path, force=False)
     pixels = ds.pixel_array.astype(np.float32)
-    if pixels.ndim > 2:
+    if pixels.ndim == 4:
         pixels = pixels[0]
+    if pixels.ndim == 3:
+        if pixels.shape[2] in (3, 4):
+            pixels = (
+                np.float32(0.299) * pixels[:, :, 0]
+                + np.float32(0.587) * pixels[:, :, 1]
+                + np.float32(0.114) * pixels[:, :, 2]
+            )
+        else:
+            pixels = pixels[0]
 
     slope = _safe_float(getattr(ds, "RescaleSlope", None))
     intercept = _safe_float(getattr(ds, "RescaleIntercept", None))
@@ -123,10 +132,15 @@ def load_dicom_view(dcm_path: Path, cache_dir: Path = Path(".xray_cache")) -> Lo
     if intercept is not None and intercept != 0.0:
         pixels = pixels + np.float32(intercept)
 
+    wc = _safe_float(getattr(ds, "WindowCenter", None))
+    ww = _safe_float(getattr(ds, "WindowWidth", None))
     photometric = str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).strip()
     if photometric == "MONOCHROME1":
         # Invert MONOCHROME1 so higher standardized intensity always means radiopaque/bright bone
-        pixels = np.float32(pixels.max() + pixels.min()) - pixels
+        px_sum = float(pixels.max() + pixels.min())
+        pixels = np.float32(px_sum) - pixels
+        if wc is not None:
+            wc = px_sum - wc
 
     height, width = int(pixels.shape[0]), int(pixels.shape[1])
     view_name = str(
@@ -157,8 +171,8 @@ def load_dicom_view(dcm_path: Path, cache_dir: Path = Path(".xray_cache")) -> Lo
         species=str(getattr(ds, "PatientSpeciesDescription", "")).strip(),
         study_date=str(getattr(ds, "StudyDate", "")).strip(),
         kvp=_safe_float(getattr(ds, "KVP", None)),
-        window_center=_safe_float(getattr(ds, "WindowCenter", None)),
-        window_width=_safe_float(getattr(ds, "WindowWidth", None)),
+        window_center=wc,
+        window_width=ww,
         spacing=_extract_spacing(ds),
         intensity_percentiles=percentiles,
     )

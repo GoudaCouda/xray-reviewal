@@ -56,3 +56,24 @@ def test_side_by_side_panel_builder(tmp_path):
     out = render_side_by_side([(p1, "Standard"), (p2, "CLAHE + Bone")], tmp_path / "combo.png")
     w, h = Image.open(out).size
     assert w > 400 and h >= 300
+
+
+def test_malformed_annotation_raises_value_error(tmp_path):
+    import pytest
+
+    img = np.full((120, 120), 20000, dtype=np.uint16)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "bad.dcm", img), cache_dir=tmp_path / "cache")
+    with pytest.raises(ValueError):
+        render_annotated_figure(
+            view,
+            tmp_path / "out.png",
+            RenderParams(),
+            [AnnotationSpec(kind="circle", points=[(50, 50)], radius=-10)],
+        )
+    with pytest.raises(ValueError):
+        render_annotated_figure(
+            view,
+            tmp_path / "out2.png",
+            RenderParams(),
+            [AnnotationSpec(kind="box", points=[(50, 50)])],
+        )

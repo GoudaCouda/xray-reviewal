@@ -206,6 +206,17 @@ def measure_cmd(
     loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
     out: dict[str, Any] = {"view_id": loaded.meta.view_id}
 
+    if (p1 is None) != (p2 is None):
+        raise typer.BadParameter("Both --p1 and --p2 must be provided together.")
+    if (den_p1 is None) != (den_p2 is None):
+        raise typer.BadParameter("Both --den-p1 and --den-p2 must be provided together.")
+    if (den_p1 or den_p2) and not (p1 and p2):
+        raise typer.BadParameter("--den-p1/--den-p2 require --p1 and --p2.")
+
+    vhs_flags = (vhs_long, vhs_short, vhs_spine)
+    if any(vhs_flags) and not all(vhs_flags):
+        raise typer.BadParameter("--vhs-long, --vhs-short, and --vhs-spine must all be provided together.")
+
     if p1 and p2:
         pt1 = _parse_point(p1)
         pt2 = _parse_point(p2)

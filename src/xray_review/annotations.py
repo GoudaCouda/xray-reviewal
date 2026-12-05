@@ -105,6 +105,21 @@ def _load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def _validate_annotation(ann: AnnotationSpec) -> None:
+    if ann.kind == "circle":
+        if not ann.points or ann.radius is None or ann.radius <= 0:
+            raise ValueError("circle annotation requires 1 point and radius > 0.")
+    elif ann.kind == "ellipse":
+        if not ann.points or ann.rx is None or ann.rx <= 0 or ann.ry is None or ann.ry <= 0:
+            raise ValueError("ellipse annotation requires 1 point and rx, ry > 0.")
+    elif ann.kind in ("box", "arrow", "caliper"):
+        if len(ann.points) < 2:
+            raise ValueError(f"{ann.kind} annotation requires 2 points.")
+    elif ann.kind == "label":
+        if not ann.points or not (ann.text and ann.text.strip()):
+            raise ValueError("label annotation requires 1 point and non-empty text.")
+
+
 def render_annotated_figure(
     view: LoadedView,
     output_path: Path,
@@ -115,6 +130,9 @@ def render_annotated_figure(
     title: str | None = None,
 ) -> RenderResult:
     """Render a clean 16-bit crop with anti-aliased source-coordinate annotations."""
+    for ann in annotations:
+        _validate_annotation(ann)
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

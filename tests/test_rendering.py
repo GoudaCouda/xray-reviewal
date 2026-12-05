@@ -55,3 +55,36 @@ def test_clahe_invert_and_empty_crop_error(tmp_path):
 
     with pytest.raises(ValueError, match="empty"):
         render_view_to_array(view, RenderParams(crop=CropBox(500, 500, 50, 50)))
+
+
+def test_noisy_air_plateau_excluded_without_trimming_tight_crop(tmp_path):
+    rng = np.random.default_rng(42)
+    # 50% noisy air (16000..18500), 48% anatomy (24000..44000), 2% bright marker (56000)
+    img = rng.integers(16000, 18500, size=(200, 200), dtype=np.uint16)
+    img[40:160, 40:170] = rng.integers(24000, 44000, size=(120, 130), dtype=np.uint16)
+    img[10:20, 10:20] = 56000
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "air.dcm", img), cache_dir=tmp_path / "cache")
+
+    _, _, stats_bone, _, _ = render_view_to_array(view, RenderParams(preset="bone"))
+    # Bone preset must anchor in anatomy (>= 24000), not in the 16k..18.5k air plateau
+    assert stats_bone.effective_window_center >= 24000.0
+
+    # Tight pure-anatomy crop should NOT drop its lowest 5% real tissue pixels
+    tight_crop = CropBox(50, 50, 100, 100)
+    _, _, stats_lung, _, _ = render_view_to_array(view, RenderParams(crop=tight_crop, preset="lung"))
+    roi = view.pixels[50:150, 50:150]
+    expected_low, expected_high = np.percentile(roi, [2.0, 65.0])
+    assert stats_lung.effective_window_center == pytest.approx((expected_low + expected_high) / 2.0, rel=0.05)
+
+
+def test_partial_window_and_zero_max_dim_handling(tmp_path):
+    img = np.linspace(18000, 42000, 80 * 100, dtype=np.uint16).reshape(80, 100)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "p.dcm", img), cache_dir=tmp_path / "cache")
+
+    with pytest.raises(ValueError, match="window_center"):
+        render_view_to_array(view, RenderParams(window_center=30000.0))
+    with pytest.raises(ValueError, match="pmin"):
+        render_view_to_array(view, RenderParams(pmin=5.0))
+
+    rgb, *_ = render_view_to_array(view, RenderParams(max_dim=0))
+    assert rgb.shape == (80, 100, 3)

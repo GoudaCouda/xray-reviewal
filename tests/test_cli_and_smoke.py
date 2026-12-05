@@ -111,3 +111,17 @@ def test_tootsie_study_readonly_smoke(tmp_path):
 
     hashes_after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in dcms}
     assert hashes_before == hashes_after
+
+
+def test_cli_rejects_partial_measure_flags(tmp_path):
+    dcm = make_synthetic_dcm(tmp_path / "m.dcm", np.zeros((64, 64), dtype=np.uint16))
+    r1 = runner.invoke(
+        app,
+        ["measure", str(dcm), "--p1", "10,10", "--p2", "20,10", "--den-p1", "0,0", "--cache-dir", str(tmp_path / "c")],
+    )
+    assert r1.exit_code != 0
+    r2 = runner.invoke(
+        app,
+        ["measure", str(dcm), "--p1", "10,10", "--p2", "20,10", "--vhs-long", "0,0,10,10", "--cache-dir", str(tmp_path / "c")],
+    )
+    assert r2.exit_code != 0

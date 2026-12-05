@@ -117,7 +117,10 @@ def compute_vhs(
     else:
         cumulative = [0.0]
         for a, b in zip(spine_points[:-1], spine_points[1:]):
-            cumulative.append(cumulative[-1] + _segment_len(a, b, spacing))
+            seg = _segment_len(a, b, spacing)
+            if seg <= 0.0:
+                raise ValueError("Consecutive spine_points must be distinct.")
+            cumulative.append(cumulative[-1] + seg)
         unit = cumulative[1]
         if cumulative[-1] <= 0.0:
             raise ValueError("Total spine landmark arc length must be > 0.")
