@@ -48,3 +48,64 @@ class LoadedView:
 
     meta: ViewMetadata
     pixels: np.ndarray
+
+
+@dataclass(frozen=True)
+class CropBox:
+    """Axis-aligned crop region in full-resolution source DICOM pixel coordinates."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+@dataclass(frozen=True)
+class RenderParams:
+    """Parameters controlling 16-bit windowing, enhancement, zoom, and coordinate grid."""
+
+    crop: CropBox | None = None
+    window_center: float | None = None
+    window_width: float | None = None
+    pmin: float | None = None
+    pmax: float | None = None
+    preset: Literal["survey", "bone", "lung", "soft_tissue", "abdomen"] | None = None
+    clahe_clip: float = 0.0
+    clahe_grid: int = 8
+    gamma: float = 1.0
+    invert: bool = False
+    colormap: Literal["none", "bone", "inferno", "viridis", "turbo"] = "none"
+    zoom: float = 1.0
+    max_dim: int | None = 2200
+    grid: bool = False
+    grid_step: int | None = None
+
+
+@dataclass(frozen=True)
+class ROIStats:
+    """Raw 16-bit standardized intensity statistics inside the rendered crop."""
+
+    crop: CropBox
+    min: float
+    max: float
+    mean: float
+    std: float
+    percentiles: dict[str, float]
+    effective_window_center: float
+    effective_window_width: float
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    """Metadata describing a rendered lossless PNG and its source-coordinate mapping."""
+
+    output_path: Path
+    source_crop: CropBox
+    image_width: int
+    image_height: int
+    canvas_offset_x: int
+    canvas_offset_y: int
+    scale_x: float
+    scale_y: float
+    roi_stats: ROIStats
+

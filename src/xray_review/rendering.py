@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from xray_review.models import CropBox, LoadedView, RenderParams, RenderResult, ROIStats
+
+_PRESET_PERCENTILES: dict[str, tuple[float, float]] = {
+    "survey": (1.0, 99.5),
+    "lung": (2.0, 65.0),
+    "soft_tissue": (10.0, 92.0),
+    "abdomen": (10.0, 92.0),
+    "bone": (45.0, 99.8),
+}
+
+_COLORMAPS: dict[str, int] = {
+    "bone": cv2.COLORMAP_BONE,
+    "inferno": cv2.COLORMAP_INFERNO,
+    "viridis": cv2.COLORMAP_VIRIDIS,
+    "turbo": cv2.COLORMAP_TURBO,
+}
+
+_STATS_PERCENTILES = [1, 5, 25, 50, 75, 95, 99]
+
+
+def _clamp_crop(crop: CropBox | None, width: int, height: int) -> CropBox:
+    if crop is None:
+        return CropBox(0, 0, width, height)
+    x0 = max(0, crop.x)
+    y0 = max(0, crop.y)
+    x1 = min(width, crop.x + crop.w)
+    y1 = min(height, crop.y + crop.h)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Clamped crop is empty for {width}x{height} image: {crop}")
+    return CropBox(x0, y0, x1 - x0, y1 - y0)
+
+
+def _resolve_window(roi: np.ndarray, params: RenderParams) -> tuple[float, float]:
+    if params.window_center is not None and params.window_width is not None:
+        half = max(params.window_width, 1.0) / 2.0
+        return params.window_center - half, params.window_center + half
+
+    if params.pmin is not None and params.pmax is not None:
+        low, high = np.percentile(roi, [params.pmin, params.pmax])
+        return float(low), float(max(high, low + 1.0))
+
+    preset = params.preset or "survey"
+    p_low, p_high = _PRESET_PERCENTILES[preset]
+    if preset != "survey" and roi.size >= 64:
+        # Exclude unexposed/collimator dark floor if the ROI contains a wide background plateau
+        p5 = float(np.percentile(roi, 5.0))
+        p95 = float(np.percentile(roi, 95.0))
+        if p95 > p5 + 1.0:
+            fg = roi[roi > p5]
+            if fg.size >= 32:
+                low, high = np.percentile(fg, [p_low, p_high])
+                return float(low), float(max(high, low + 1.0))
+
+    low, high = np.percentile(roi, [p_low, p_high])
+    return float(low), float(max(high, low + 1.0))
+
+
+def _choose_grid_step(span: int) -> int:
+    for step in (25, 50, 100, 200, 250, 500):
+        if span / step <= 12:
+            return step
+    return 500
+
+
+def _add_coordinate_grid(
+    rgb: np.ndarray,
+    crop: CropBox,
+    scale_x: float,
+    scale_y: float,
+    grid_step: int | None,
+) -> tuple[np.ndarray, int, int]:
+    gutter_left = 56
+    gutter_top = 40
+    h, w = rgb.shape[:2]
+    canvas = Image.new("RGB", (w + gutter_left, h + gutter_top), (18, 22, 28))
+    canvas.paste(Image.fromarray(rgb), (gutter_left, gutter_top))
+
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw_ov = ImageDraw.Draw(overlay)
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+
+    step = grid_step or _choose_grid_step(max(crop.w, crop.h))
+
+    # Vertical lines (X source coordinates)
+    first_x = ((crop.x + step - 1) // step) * step
+    for sx in range(first_x, crop.x + crop.w + 1, step):
+        cx = int(round(gutter_left + (sx - crop.x) * scale_x))
+        if gutter_left <= cx < canvas.width:
+            draw_ov.line([(cx, gutter_top), (cx, canvas.height)], fill=(0, 229, 255, 70), width=1)
+            draw.line([(cx, gutter_top - 6), (cx, gutter_top)], fill=(0, 229, 255), width=1)
+            draw.text((cx + 2, 12), str(sx), fill=(220, 240, 255), font=font)
+
+    # Horizontal lines (Y source coordinates)
+    first_y = ((crop.y + step - 1) // step) * step
+    for sy in range(first_y, crop.y + crop.h + 1, step):
+        cy = int(round(gutter_top + (sy - crop.y) * scale_y))
+        if gutter_top <= cy < canvas.height:
+            draw_ov.line([(gutter_left, cy), (canvas.width, cy)], fill=(0, 229, 255, 70), width=1)
+            draw.line([(gutter_left - 6, cy), (gutter_left, cy)], fill=(0, 229, 255), width=1)
+            draw.text((6, max(gutter_top, cy - 6)), str(sy), fill=(220, 240, 255), font=font)
+
+    draw.text((4, 4), "x/y", fill=(0, 229, 255), font=font)
+    composited = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    return np.asarray(composited), gutter_left, gutter_top
+
+
+def render_view_to_array(
+    view: LoadedView,
+    params: RenderParams,
+) -> tuple[np.ndarray, CropBox, ROIStats, float, float]:
+    """Render a 16-bit view crop to an 8-bit RGB array without coordinate rulers."""
+    crop = _clamp_crop(params.crop, view.meta.width, view.meta.height)
+    roi = view.pixels[crop.y : crop.y + crop.h, crop.x : crop.x + crop.w]
+
+    low, high = _resolve_window(roi, params)
+    pct_vals = np.percentile(roi, _STATS_PERCENTILES)
+    roi_stats = ROIStats(
+        crop=crop,
+        min=float(roi.min()),
+        max=float(roi.max()),
+        mean=float(roi.mean()),
+        std=float(roi.std()),
+        percentiles={f"p{k}": float(v) for k, v in zip(_STATS_PERCENTILES, pct_vals)},
+        effective_window_center=(low + high) / 2.0,
+        effective_window_width=max(high - low, 1.0),
+    )
+
+    norm = np.clip((roi - np.float32(low)) / np.float32(max(high - low, 1.0)), 0.0, 1.0)
+    if params.gamma != 1.0:
+        norm = np.power(norm, np.float32(params.gamma))
+
+    if params.clahe_clip > 0.0:
+        u16 = np.round(norm * 65535.0).astype(np.uint16)
+        clahe = cv2.createCLAHE(
+            clipLimit=float(params.clahe_clip),
+            tileGridSize=(int(params.clahe_grid), int(params.clahe_grid)),
+        )
+        u16_eq = clahe.apply(u16)
+        u8 = np.right_shift(u16_eq, 8).astype(np.uint8)
+    else:
+        u8 = np.round(norm * 255.0).astype(np.uint8)
+
+    if params.invert:
+        u8 = 255 - u8
+
+    if params.colormap != "none":
+        bgr = cv2.applyColorMap(u8, _COLORMAPS[params.colormap])
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    else:
+        rgb = np.stack([u8, u8, u8], axis=-1)
+
+    target_w = max(1, int(round(crop.w * params.zoom)))
+    target_h = max(1, int(round(crop.h * params.zoom)))
+    if params.max_dim is not None and max(target_w, target_h) > params.max_dim:
+        factor = params.max_dim / float(max(target_w, target_h))
+        target_w = max(1, int(round(target_w * factor)))
+        target_h = max(1, int(round(target_h * factor)))
+
+    if target_w != crop.w or target_h != crop.h:
+        interp = cv2.INTER_CUBIC if target_w > crop.w else cv2.INTER_AREA
+        rgb = cv2.resize(rgb, (target_w, target_h), interpolation=interp)
+
+    scale_x = target_w / float(crop.w)
+    scale_y = target_h / float(crop.h)
+    return rgb, crop, roi_stats, scale_x, scale_y
+
+
+def render_dicom_view(
+    view: LoadedView,
+    output_path: Path,
+    params: RenderParams,
+) -> RenderResult:
+    """Render a 16-bit view crop to a lossless 8-bit PNG with optional source-pixel grid."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rgb, crop, roi_stats, scale_x, scale_y = render_view_to_array(view, params)
+    offset_x, offset_y = 0, 0
+    if params.grid:
+        rgb, offset_x, offset_y = _add_coordinate_grid(rgb, crop, scale_x, scale_y, params.grid_step)
+
+    Image.fromarray(rgb).save(output_path, format="PNG", compress_level=6)
+    return RenderResult(
+        output_path=output_path,
+        source_crop=crop,
+        image_width=int(rgb.shape[1]),
+        image_height=int(rgb.shape[0]),
+        canvas_offset_x=offset_x,
+        canvas_offset_y=offset_y,
+        scale_x=scale_x,
+        scale_y=scale_y,
+        roi_stats=roi_stats,
+    )
