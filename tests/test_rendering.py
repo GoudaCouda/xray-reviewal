@@ -73,7 +73,7 @@ def test_noisy_air_plateau_excluded_without_trimming_tight_crop(tmp_path):
     tight_crop = CropBox(50, 50, 100, 100)
     _, _, stats_lung, _, _ = render_view_to_array(view, RenderParams(crop=tight_crop, preset="lung"))
     roi = view.pixels[50:150, 50:150]
-    expected_low, expected_high = np.percentile(roi, [2.0, 65.0])
+    expected_low, expected_high = np.percentile(roi, [2.0, 92.0])
     assert stats_lung.effective_window_center == pytest.approx((expected_low + expected_high) / 2.0, rel=0.05)
 
 
@@ -101,3 +101,41 @@ def test_render_window_sweep_creates_2x2_contact_sheet(tmp_path):
     w, h = Image.open(out).size
     assert w > 160 and h > 120
     assert res.source_crop == CropBox(20, 20, 80, 60)
+
+
+def test_lung_preset_preserves_dense_obscured_zone_without_clipping(tmp_path):
+    # Aerated lung (20000..30000, 65% of pixels) + dense obscured retrodiaphragmatic zone (34000..40000, 25%) + bone (46000, 10%)
+    img = np.full((100, 100), 25000, dtype=np.uint16)
+    img[:65, :] = np.linspace(20000, 30000, 65 * 100, dtype=np.uint16).reshape(65, 100)
+    img[65:90, :50] = 35000  # background obscured soft tissue
+    img[65:90, 50:] = 39500  # 30mm mass inside obscured retrodiaphragmatic zone
+    img[90:, :] = 46000  # bone
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "obscured.dcm", img), cache_dir=tmp_path / "cache")
+
+    rgb_lung, *_ = render_view_to_array(view, RenderParams(preset="lung"))
+    # Mass (39500) vs surrounding retrodiaphragmatic soft tissue (35000) must NOT both clip to 255!
+    bg_val = int(rgb_lung[75, 25, 0])
+    mass_val = int(rgb_lung[75, 75, 0])
+    assert mass_val - bg_val >= 15 and bg_val < 245
+
+    rgb_med, *_ = render_view_to_array(view, RenderParams(preset="mediastinum"))
+    assert int(rgb_med[75, 75, 0]) - int(rgb_med[75, 25, 0]) >= 25
+
+
+def test_render_foreground_tiles_trims_air_and_covers_with_overlap(tmp_path):
+    from xray_review.rendering import render_foreground_tiles
+
+    # 200x300 frame with dark air border (16000) and foreground body at x=60..240, y=40..160
+    img = np.full((200, 300), 16000, dtype=np.uint16)
+    img[40:160, 60:240] = np.linspace(26000, 42000, 120 * 180, dtype=np.uint16).reshape(120, 180)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "tile.dcm", img), cache_dir=tmp_path / "cache")
+
+    results = render_foreground_tiles(view, tmp_path / "tiles", rows=2, cols=2, overlap=0.15, preset="mediastinum")
+    assert len(results) == 4
+    for r in results:
+        assert r.output_path.exists()
+    # Leftmost tile should start near trimmed foreground x=60 (not x=0)
+    assert min(r.source_crop.x for r in results) >= 40
+    # Adjacent horizontal tiles must overlap in source X
+    t0, t1 = results[0].source_crop, results[1].source_crop
+    assert t0.x + t0.w > t1.x

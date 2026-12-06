@@ -18,8 +18,10 @@ Use this skill whenever asked to review DICOM radiographs (`xrays/.../*.dcm`) an
 ## CLI Quick Reference
 
 - `uv run xray inspect <study_or_dcm> --out-dir sessions/<run> [--chart <path>]`
-- `uv run xray render <dcm> --out <png> [--crop x,y,w,h] [--preset survey|lung|soft_tissue|abdomen|bone] [--wc <f> --ww <f>] [--pmin <f> --pmax <f>] [--clahe 0.0] [--gamma 1.0] [--invert] [--colormap none|bone|inferno|viridis|turbo] [--zoom 2.0] [--grid/--no-grid]`
+- `uv run xray render <dcm> --out <png> [--crop x,y,w,h] [--preset survey|lung|soft_tissue|abdomen|mediastinum|bone] [--wc <f> --ww <f>] [--pmin <f> --pmax <f>] [--clahe 0.0] [--gamma 1.0] [--invert] [--colormap none|bone|inferno|viridis|turbo] [--zoom 2.0] [--grid/--no-grid]`
 - `uv run xray sweep <dcm> --out <png> [--crop x,y,w,h] [--clahe 0.0] [--zoom 1.0] [--grid/--no-grid]` *(2x2 soft-tissue / lung / bone / inverted contact sheet)*
+- `uv run xray tile <dcm> --out-dir <dir> [--rows 2 --cols 2 --overlap 0.15 --preset mediastinum]` *(overlapping foreground grid tiles)*
+- `uv run xray compare-roi <dcm> --box1 x,y,w,h --box2 x,y,w,h [--label1 right --label2 left --preview <png>]` *(16-bit density symmetry check)*
 - `uv run xray measure <dcm> [--p1 x,y --p2 x,y] [--den-p1 x,y --den-p2 x,y --label <str>] [--vhs-long x1,y1,x2,y2 --vhs-short x1,y1,x2,y2 --vhs-spine x1,y1;x2,y2;...] [--preview <png>]`
 - `uv run xray cite <dcm> --out reports/<Patient>/<Date>/figures/<fig>.png --circle cx,cy,r:Label:#FF3366 [--id C1] [--preset soft_tissue] [--pad 3.5] [--inset/--no-inset] [--scale-bar-mm 10]` *(auto-cropped overview locator + zoomed detail)*
 - `uv run xray annotate <dcm> --out reports/<Patient>/<Date>/figures/<fig>.png [--crop x,y,w,h] [--preset ...] [--clahe ...] [--circle cx,cy,r:Label:#00E5FF] [--arrow tx,ty,tipx,tipy:Label:#FF3366] [--caliper x1,y1,x2,y2::#FFD166] [--scale-bar-mm 10]`

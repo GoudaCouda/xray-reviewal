@@ -55,3 +55,22 @@ def test_duplicate_vhs_spine_landmarks_raise_value_error():
             spine_points=[(100, 200), (100, 200), (200, 200)],
             spacing=spacing,
         )
+
+
+def test_compare_rois_detects_asymmetric_16bit_density(tmp_path):
+    import numpy as np
+
+    from conftest import make_synthetic_dcm
+    from xray_review.dicom_io import load_dicom_view
+    from xray_review.measurements import compare_rois
+    from xray_review.models import CropBox
+
+    img = np.full((120, 160), 22000, dtype=np.uint16)
+    img[20:60, 90:130] = 31000  # asymmetric soft-tissue mass on one side
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "asym.dcm", img), cache_dir=tmp_path / "cache")
+
+    cmp_res = compare_rois(view, CropBox(20, 20, 40, 40), CropBox(90, 20, 40, 40), label1="right", label2="left")
+    assert cmp_res.label1 == "right" and cmp_res.label2 == "left"
+    assert cmp_res.mean_diff == pytest.approx(9000.0)
+    assert cmp_res.median_diff == pytest.approx(9000.0)
+    assert cmp_res.mean_ratio == pytest.approx(31000.0 / 22000.0, rel=1e-3)

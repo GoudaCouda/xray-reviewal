@@ -18,9 +18,9 @@ from xray_review.annotations import (
     render_side_by_side,
 )
 from xray_review.dicom_io import discover_study, load_dicom_view
-from xray_review.measurements import compute_vhs, measure_distance, measure_ratio
+from xray_review.measurements import compare_rois, compute_vhs, measure_distance, measure_ratio
 from xray_review.models import AnnotationSpec, CropBox, RenderParams
-from xray_review.rendering import render_dicom_view, render_window_sweep
+from xray_review.rendering import render_dicom_view, render_foreground_tiles, render_window_sweep
 from xray_review.reporting import build_html_report
 
 app = typer.Typer(
@@ -160,7 +160,7 @@ def render_cmd(
     ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
     pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
     pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
-    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"]] = typer.Option(
         None, "--preset", help="Windowing preset."
     ),
     clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit (0 disables)."),
@@ -222,6 +222,79 @@ def sweep_cmd(
         grid_step=grid_step,
     )
     _json_out(asdict(res))
+
+
+@app.command("tile")
+def tile_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    out_dir: Path = typer.Option(..., "--out-dir", help="Directory for overlapping foreground tiles."),
+    rows: int = typer.Option(2, "--rows", help="Number of tile rows."),
+    cols: int = typer.Option(2, "--cols", help="Number of tile columns."),
+    overlap: float = typer.Option(0.15, "--overlap", help="Overlap fraction between adjacent tiles."),
+    preset: Literal["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"] = typer.Option(
+        "soft_tissue", "--preset", help="Windowing preset."
+    ),
+    clahe: float = typer.Option(0.0, "--clahe", help="Optional 16-bit CLAHE clip limit."),
+    invert: bool = typer.Option(False, "--invert", help="Invert grayscale (bone-black)."),
+    grid: bool = typer.Option(True, "--grid/--no-grid", help="Overlay source-pixel coordinate grid."),
+    max_dim: Optional[int] = typer.Option(1400, "--max-dim", help="Max output dimension per tile."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Trim dark air margins and slice foreground anatomy into overlapping gridded tiles."""
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    tiles = render_foreground_tiles(
+        loaded,
+        out_dir,
+        rows=rows,
+        cols=cols,
+        overlap=overlap,
+        preset=preset,
+        clahe_clip=clahe,
+        invert=invert,
+        grid=grid,
+        max_dim=max_dim,
+    )
+    _json_out({"view_id": loaded.meta.view_id, "tiles": [asdict(t) for t in tiles]})
+
+
+@app.command("compare-roi")
+def compare_roi_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    box1: str = typer.Option(..., "--box1", help="First ROI box x,y,w,h."),
+    box2: str = typer.Option(..., "--box2", help="Second ROI box x,y,w,h."),
+    label1: str = typer.Option("roi1", "--label1", help="Label for first ROI."),
+    label2: str = typer.Option("roi2", "--label2", help="Label for second ROI."),
+    preview: Optional[Path] = typer.Option(None, "--preview", help="Optional preview PNG plotting both ROI boxes."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Compare raw 16-bit pixel density statistics between two symmetric ROIs."""
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    b1 = _parse_crop(box1)
+    b2 = _parse_crop(box2)
+    assert b1 is not None and b2 is not None
+    cmp_res = compare_rois(loaded, b1, b2, label1=label1, label2=label2)
+    out: dict[str, Any] = {"view_id": loaded.meta.view_id, "comparison": asdict(cmp_res)}
+
+    if preview is not None:
+        specs = [
+            AnnotationSpec(
+                kind="box",
+                points=[(float(cmp_res.box1.x), float(cmp_res.box1.y)), (float(cmp_res.box1.x + cmp_res.box1.w), float(cmp_res.box1.y + cmp_res.box1.h))],
+                text=f"{label1} ({cmp_res.stats1['mean']:.0f})",
+                color="#00E5FF",
+            ),
+            AnnotationSpec(
+                kind="box",
+                points=[(float(cmp_res.box2.x), float(cmp_res.box2.y)), (float(cmp_res.box2.x + cmp_res.box2.w), float(cmp_res.box2.y + cmp_res.box2.h))],
+                text=f"{label2} ({cmp_res.stats2['mean']:.0f})",
+                color="#FF3366",
+            ),
+        ]
+        crop = _auto_crop_for_annotations(specs, loaded.meta.width, loaded.meta.height, pad_scale=1.8)
+        render_annotated_figure(loaded, preview, RenderParams(crop=crop, preset="mediastinum"), specs)
+        out["preview_png"] = str(preview)
+
+    _json_out(out)
 
 
 @app.command("measure")
@@ -307,7 +380,7 @@ def annotate_cmd(
     ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
     pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
     pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
-    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"]] = typer.Option(
         None, "--preset", help="Windowing preset."
     ),
     clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit."),
@@ -435,7 +508,7 @@ def cite_cmd(
     ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
     pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
     pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
-    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"]] = typer.Option(
         "soft_tissue", "--preset", help="Windowing preset."
     ),
     clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit."),

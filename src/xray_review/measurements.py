@@ -2,7 +2,17 @@ from __future__ import annotations
 
 import math
 
-from xray_review.models import DistanceResult, RatioResult, SpacingInfo, VHSResult
+import numpy as np
+
+from xray_review.models import (
+    CropBox,
+    DistanceResult,
+    LoadedView,
+    RatioResult,
+    ROIComparisonResult,
+    SpacingInfo,
+    VHSResult,
+)
 
 
 def measure_distance(
@@ -139,4 +149,54 @@ def compute_vhs(
         short_axis_v=short_v,
         vhs=long_v + short_v,
         method_note=note,
+    )
+
+
+def _roi_summary(pixels: np.ndarray, box: CropBox) -> tuple[CropBox, dict[str, float]]:
+    h, w = pixels.shape[:2]
+    x0 = max(0, box.x)
+    y0 = max(0, box.y)
+    x1 = min(w, box.x + box.w)
+    y1 = min(h, box.y + box.h)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Clamped ROI box is empty for {w}x{h} image: {box}")
+    clamped = CropBox(x0, y0, x1 - x0, y1 - y0)
+    roi = pixels[y0:y1, x0:x1]
+    p25, p50, p75, p90 = np.percentile(roi, [25, 50, 75, 90])
+    return clamped, {
+        "mean": float(roi.mean()),
+        "std": float(roi.std()),
+        "p25": float(p25),
+        "median": float(p50),
+        "p75": float(p75),
+        "p90": float(p90),
+    }
+
+
+def compare_rois(
+    view: LoadedView,
+    box1: CropBox,
+    box2: CropBox,
+    *,
+    label1: str = "roi1",
+    label2: str = "roi2",
+) -> ROIComparisonResult:
+    """Compare raw 16-bit density statistics between two regions of interest (e.g., right vs. left)."""
+    c1, s1 = _roi_summary(view.pixels, box1)
+    c2, s2 = _roi_summary(view.pixels, box2)
+    mean_diff = s2["mean"] - s1["mean"]
+    median_diff = s2["median"] - s1["median"]
+    p90_diff = s2["p90"] - s1["p90"]
+    mean_ratio = (s2["mean"] / s1["mean"]) if abs(s1["mean"]) > 1e-6 else None
+    return ROIComparisonResult(
+        box1=c1,
+        box2=c2,
+        label1=label1,
+        label2=label2,
+        stats1=s1,
+        stats2=s2,
+        mean_diff=mean_diff,
+        median_diff=median_diff,
+        p90_diff=p90_diff,
+        mean_ratio=mean_ratio,
     )

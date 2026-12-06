@@ -19,9 +19,9 @@ from xray_review.annotations import (
     render_side_by_side,
 )
 from xray_review.dicom_io import discover_study, load_dicom_view
-from xray_review.measurements import compute_vhs, measure_distance, measure_ratio
+from xray_review.measurements import compare_rois, compute_vhs, measure_distance, measure_ratio
 from xray_review.models import AnnotationSpec, CropBox, RenderParams
-from xray_review.rendering import render_dicom_view, render_window_sweep
+from xray_review.rendering import render_dicom_view, render_foreground_tiles, render_window_sweep
 from xray_review.reporting import build_html_report
 
 _SYSTEM_PROMPT = """You are an iterative veterinary radiology review assistant operating on 16-bit DICOM radiographs.
@@ -31,6 +31,8 @@ Guidelines:
 - All `(x, y)` coordinates across crops, measurements, citations, and annotations use full-resolution source DICOM pixel coordinates read directly from gridded renders.
 - Source `.dcm` files are strictly read-only.
 - Every generated PNG is automatically shown back to you as an image after the tool call; inspect your crops, sweeps, measurement previews, and final figures visually before writing the report.
+- Do not declare obscured lung zones (behind the diaphragm/liver, retrocardiac, cranial mediastinum/heart base, or breast/forelimb shadows) clear on a lung window alone—check them with `sweep_view`, `mediastinum`, or `soft_tissue` windows.
+- Guard against satisfaction of search: do not stop searching after spotting small crisp calcifications or end-on vessels, and when a localized opacity coincides with a secondary structural sign (such as tracheal deviation, asymmetric 16-bit density via `compare_rois`, or silhouette rounding), keep mass/lesion in the differential rather than dismissing it outright as artifact or fat.
 - When `spacing.source == "ImagerPixelSpacing"`, note that millimeter values are detector-plane estimates subject to magnification and pair them with magnification-invariant ratios where helpful.
 - When ready, write `report.md` referencing your figures as `figures/<filename>` and compile `report.html` via `write_and_compile_report`.
 """
@@ -149,7 +151,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "dcm_path": {"type": "string"},
                         "filename": {"type": "string", "description": "Filename inside session work directory."},
                         "crop": crop_schema,
-                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen"]},
+                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"]},
                         "wc": {"type": "number"},
                         "ww": {"type": "number"},
                         "pmin": {"type": "number"},
@@ -224,7 +226,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "filename": {"type": "string", "description": "Output PNG filename inside report figures/ directory."},
                         "targets": {"type": "array", "items": ann_item, "minItems": 1},
                         "crop": crop_schema,
-                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen"], "default": "soft_tissue"},
+                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"], "default": "soft_tissue"},
                         "clahe": {"type": "number", "default": 0.0},
                         "invert": {"type": "boolean", "default": False},
                         "zoom": {"type": "number", "default": 1.5},
@@ -248,7 +250,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "dcm_path": {"type": "string"},
                         "filename": {"type": "string"},
                         "crop": crop_schema,
-                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen"]},
+                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"]},
                         "clahe": {"type": "number", "default": 0.0},
                         "invert": {"type": "boolean", "default": False},
                         "zoom": {"type": "number", "default": 1.0},
@@ -277,6 +279,45 @@ def _tool_schemas() -> list[dict[str, Any]]:
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
                     "required": ["path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "tile_view",
+                "description": "Trim dark air margins and slice foreground anatomy into overlapping gridded tiles to avoid skipping regions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dcm_path": {"type": "string"},
+                        "subdir": {"type": "string", "description": "Subdirectory inside session work dir."},
+                        "rows": {"type": "integer", "default": 2},
+                        "cols": {"type": "integer", "default": 2},
+                        "overlap": {"type": "number", "default": 0.15},
+                        "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"], "default": "soft_tissue"},
+                        "invert": {"type": "boolean", "default": False},
+                    },
+                    "required": ["dcm_path", "subdir"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "compare_rois",
+                "description": "Compare raw 16-bit density statistics between two symmetric boxes (e.g., right vs. left) to check asymmetry objectively.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dcm_path": {"type": "string"},
+                        "box1": crop_schema,
+                        "box2": crop_schema,
+                        "label1": {"type": "string", "default": "roi1"},
+                        "label2": {"type": "string", "default": "roi2"},
+                        "preview_filename": {"type": "string"},
+                    },
+                    "required": ["dcm_path", "box1", "box2"],
                 },
             },
         },
@@ -520,6 +561,51 @@ def _execute_tool(
             images_to_attach.append((f"Chart image {target.name}", target))
             return {"path": str(target), "kind": "image", "attached": True}, images_to_attach
         return {"path": str(target), "kind": "text", "content": target.read_text(encoding="utf-8", errors="replace")}, []
+
+    if name == "tile_view":
+        tile_dir = _safe_join(work_dir, args["subdir"])
+        loaded = load_dicom_view(Path(args["dcm_path"]), cache_dir=cfg.cache_dir)
+        tiles = render_foreground_tiles(
+            loaded,
+            tile_dir,
+            rows=int(args.get("rows", 2)),
+            cols=int(args.get("cols", 2)),
+            overlap=float(args.get("overlap", 0.15)),
+            preset=args.get("preset", "soft_tissue"),
+            invert=bool(args.get("invert", False)),
+            grid=True,
+        )
+        for t in tiles:
+            images_to_attach.append((f"Tile {t.output_path.name}", t.output_path))
+        return {"view_id": loaded.meta.view_id, "tiles": [asdict(t) for t in tiles]}, images_to_attach
+
+    if name == "compare_rois":
+        loaded = load_dicom_view(Path(args["dcm_path"]), cache_dir=cfg.cache_dir)
+        b1, b2 = CropBox(*args["box1"]), CropBox(*args["box2"])
+        l1, l2 = args.get("label1", "roi1"), args.get("label2", "roi2")
+        cmp_res = compare_rois(loaded, b1, b2, label1=l1, label2=l2)
+        out: dict[str, Any] = {"view_id": loaded.meta.view_id, "comparison": asdict(cmp_res)}
+        if args.get("preview_filename"):
+            prev_path = _safe_join(work_dir, args["preview_filename"])
+            specs = [
+                AnnotationSpec(
+                    kind="box",
+                    points=[(float(cmp_res.box1.x), float(cmp_res.box1.y)), (float(cmp_res.box1.x + cmp_res.box1.w), float(cmp_res.box1.y + cmp_res.box1.h))],
+                    text=f"{l1} ({cmp_res.stats1['mean']:.0f})",
+                    color="#00E5FF",
+                ),
+                AnnotationSpec(
+                    kind="box",
+                    points=[(float(cmp_res.box2.x), float(cmp_res.box2.y)), (float(cmp_res.box2.x + cmp_res.box2.w), float(cmp_res.box2.y + cmp_res.box2.h))],
+                    text=f"{l2} ({cmp_res.stats2['mean']:.0f})",
+                    color="#FF3366",
+                ),
+            ]
+            crop = _auto_crop_for_annotations(specs, loaded.meta.width, loaded.meta.height, pad_scale=1.8)
+            render_annotated_figure(loaded, prev_path, RenderParams(crop=crop, preset="mediastinum"), specs)
+            out["preview_png"] = str(prev_path)
+            images_to_attach.append((f"ROI comparison {prev_path.name}", prev_path))
+        return out, images_to_attach
 
     if name == "write_and_compile_report":
         md_path = _safe_join(cfg.out_dir, "report.md")

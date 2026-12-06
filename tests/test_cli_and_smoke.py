@@ -193,3 +193,45 @@ def test_cli_sweep_measure_preview_cite_and_panel_commas(tmp_path):
     assert r_pan.exit_code == 0, r_pan.output
     assert json.loads(r_pan.stdout)["panels"] == 2
     assert combo_png.exists()
+
+
+def test_cli_tile_and_compare_roi(tmp_path):
+    arr = np.full((200, 260), 16000, dtype=np.uint16)
+    arr[30:170, 40:220] = 26000
+    arr[40:90, 140:190] = 34000
+    dcm = make_synthetic_dcm(tmp_path / "t.dcm", arr)
+    cache = str(tmp_path / "cache")
+
+    r_tile = runner.invoke(
+        app,
+        ["tile", str(dcm), "--out-dir", str(tmp_path / "tiles"), "--rows", "2", "--cols", "2", "--preset", "mediastinum", "--cache-dir", cache],
+    )
+    assert r_tile.exit_code == 0, r_tile.output
+    tile_data = json.loads(r_tile.stdout)
+    assert len(tile_data["tiles"]) == 4
+    assert all(Path(t["output_path"]).exists() for t in tile_data["tiles"])
+
+    prev = tmp_path / "cmp_prev.png"
+    r_cmp = runner.invoke(
+        app,
+        [
+            "compare-roi",
+            str(dcm),
+            "--box1",
+            "50,40,50,50",
+            "--box2",
+            "140,40,50,50",
+            "--label1",
+            "right",
+            "--label2",
+            "left",
+            "--preview",
+            str(prev),
+            "--cache-dir",
+            cache,
+        ],
+    )
+    assert r_cmp.exit_code == 0, r_cmp.output
+    cmp_data = json.loads(r_cmp.stdout)
+    assert cmp_data["comparison"]["mean_diff"] == pytest.approx(8000.0)
+    assert Path(cmp_data["preview_png"]).exists()

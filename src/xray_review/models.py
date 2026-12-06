@@ -69,7 +69,7 @@ class RenderParams:
     window_width: float | None = None
     pmin: float | None = None
     pmax: float | None = None
-    preset: Literal["survey", "bone", "lung", "soft_tissue", "abdomen"] | None = None
+    preset: Literal["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"] | None = None
     clahe_clip: float = 0.0
     clahe_grid: int = 8
     gamma: float = 1.0
@@ -147,6 +147,22 @@ class VHSResult:
     short_axis_v: float
     vhs: float
     method_note: str
+
+
+@dataclass(frozen=True)
+class ROIComparisonResult:
+    """Raw 16-bit intensity comparison between two source-pixel regions of interest."""
+
+    box1: CropBox
+    box2: CropBox
+    label1: str
+    label2: str
+    stats1: dict[str, float]
+    stats2: dict[str, float]
+    mean_diff: float
+    median_diff: float
+    p90_diff: float
+    mean_ratio: float | None
 
 
 @dataclass(frozen=True)

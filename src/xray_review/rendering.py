@@ -10,9 +10,10 @@ from xray_review.models import CropBox, LoadedView, RenderParams, RenderResult, 
 
 _PRESET_PERCENTILES: dict[str, tuple[float, float]] = {
     "survey": (1.0, 99.5),
-    "lung": (2.0, 65.0),
+    "lung": (2.0, 92.0),
     "soft_tissue": (10.0, 92.0),
     "abdomen": (10.0, 92.0),
+    "mediastinum": (30.0, 96.0),
     "bone": (45.0, 99.8),
 }
 
@@ -168,8 +169,9 @@ def render_view_to_array(
     )
 
     norm = np.clip((roi - np.float32(low)) / np.float32(max(high - low, 1.0)), 0.0, 1.0)
-    if params.gamma != 1.0:
-        norm = np.power(norm, np.float32(params.gamma))
+    effective_gamma = 0.72 if (params.preset == "lung" and params.gamma == 1.0) else params.gamma
+    if effective_gamma != 1.0:
+        norm = np.power(norm, np.float32(effective_gamma))
 
     if params.clahe_clip > 0.0:
         u16 = np.round(norm * 65535.0).astype(np.uint16)
@@ -314,3 +316,84 @@ def render_window_sweep(
         scale_y=first_sy,
         roi_stats=first_stats,
     )
+
+
+def _detect_foreground_bbox(pixels: np.ndarray) -> CropBox:
+    h, w = pixels.shape[:2]
+    r_min, r_max = float(pixels.min()), float(pixels.max())
+    if r_max <= r_min + 1.0:
+        return CropBox(0, 0, w, h)
+    scaled = np.clip((pixels - np.float32(r_min)) / np.float32(r_max - r_min) * 255.0, 0, 255).astype(np.uint8)
+    otsu_u8, _ = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    t_otsu = r_min + (float(otsu_u8) / 255.0) * (r_max - r_min)
+    low_mask = pixels <= t_otsu
+    low_frac = float(low_mask.mean())
+    if 0.10 <= low_frac <= 0.85:
+        bg = pixels[low_mask]
+        fg = pixels[~low_mask]
+        std_low = float(bg.std())
+        mean_gap = float(fg.mean()) - float(bg.mean())
+        p_span = float(np.percentile(pixels, 95.0) - np.percentile(pixels, 5.0))
+        if std_low < 0.12 * max(p_span, 1.0) and mean_gap > 3.0 * max(std_low, 1.0):
+            ys, xs = np.nonzero(~low_mask)
+            if xs.size > 0 and ys.size > 0:
+                x0 = int(xs.min())
+                x1 = int(xs.max()) + 1
+                y0 = int(ys.min())
+                y1 = int(ys.max()) + 1
+                if (x1 - x0) >= 32 and (y1 - y0) >= 32:
+                    return CropBox(x0, y0, x1 - x0, y1 - y0)
+    return CropBox(0, 0, w, h)
+
+
+def render_foreground_tiles(
+    view: LoadedView,
+    out_dir: Path,
+    *,
+    rows: int = 2,
+    cols: int = 2,
+    overlap: float = 0.15,
+    preset: str = "soft_tissue",
+    clahe_clip: float = 0.0,
+    invert: bool = False,
+    grid: bool = True,
+    max_dim: int | None = 1400,
+) -> list[RenderResult]:
+    """Trim dark air margins and slice foreground anatomy into overlapping gridded tiles."""
+    if rows < 1 or cols < 1:
+        raise ValueError("rows and cols must be >= 1.")
+    if not (0.0 <= overlap < 0.5):
+        raise ValueError("overlap must be in [0.0, 0.5).")
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fg = _detect_foreground_bbox(view.pixels)
+
+    step_w = fg.w / float(cols)
+    step_h = fg.h / float(rows)
+    pad_w = step_w * overlap
+    pad_h = step_h * overlap
+
+    results: list[RenderResult] = []
+    for r in range(rows):
+        for c in range(cols):
+            tx0 = int(round(max(fg.x, fg.x + c * step_w - (pad_w if c > 0 else 0.0))))
+            tx1 = int(round(min(fg.x + fg.w, fg.x + (c + 1) * step_w + (pad_w if c < cols - 1 else 0.0))))
+            ty0 = int(round(max(fg.y, fg.y + r * step_h - (pad_h if r > 0 else 0.0))))
+            ty1 = int(round(min(fg.y + fg.h, fg.y + (r + 1) * step_h + (pad_h if r < rows - 1 else 0.0))))
+            tile_crop = CropBox(tx0, ty0, max(1, tx1 - tx0), max(1, ty1 - ty0))
+            tile_path = out_dir / f"tile_r{r + 1}c{c + 1}_{preset}.png"
+            res = render_dicom_view(
+                view,
+                tile_path,
+                RenderParams(
+                    crop=tile_crop,
+                    preset=preset,  # type: ignore[arg-type]
+                    clahe_clip=clahe_clip,
+                    invert=invert,
+                    grid=grid,
+                    max_dim=max_dim,
+                ),
+            )
+            results.append(res)
+    return results
