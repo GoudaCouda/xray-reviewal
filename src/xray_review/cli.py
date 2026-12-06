@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import asdict
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any, Literal, Optional
 import typer
 from PIL import ImageColor
 
+from xray_review.agent_runner import ReviewRunConfig, run_api_review
 from xray_review.annotations import (
     _auto_crop_for_annotations,
     render_annotated_figure,
@@ -528,3 +530,50 @@ def report_cmd(
 
     html_path = build_html_report(markdown_path, out, views_meta=views_meta, title=title)
     _json_out({"markdown_path": str(markdown_path), "html_path": str(html_path)})
+
+
+@app.command("review")
+def review_cmd(
+    study_path: Path = typer.Argument(..., help="Study directory or single .dcm file to review."),
+    model: str = typer.Option("gpt-4o", "--model", help="Model name (e.g. gpt-4o, gpt-4.1, o3, gemini-2.5-pro)."),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key (defaults to OPENAI_API_KEY env var)."),
+    base_url: Optional[str] = typer.Option(
+        None, "--base-url", help="Optional OpenAI-compatible base URL (defaults to OPENAI_BASE_URL env var)."
+    ),
+    reasoning_effort: Optional[Literal["low", "medium", "high"]] = typer.Option(
+        None, "--reasoning-effort", help="Optional reasoning effort for reasoning models."
+    ),
+    chart: Optional[Path] = typer.Option(None, "--chart", help="Optional clinical chart file or directory."),
+    out_dir: Optional[Path] = typer.Option(None, "--out-dir", help="Report output directory (default: reports/<study>)."),
+    session_dir: Optional[Path] = typer.Option(
+        None, "--session-dir", help="Working renders directory (default: sessions/<study>)."
+    ),
+    image_detail: Literal["auto", "low", "high"] = typer.Option("high", "--image-detail", help="Vision detail level."),
+    prompt: Optional[str] = typer.Option(None, "--prompt", help="Optional extra instructions for the review."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Run an uncapped iterative radiology review using an OpenAI or OpenAI-compatible API key."""
+    resolved_key = api_key or os.environ.get("OPENAI_API_KEY")
+    if not resolved_key:
+        typer.echo("Missing API key: pass --api-key or set the OPENAI_API_KEY environment variable.", err=True)
+        raise typer.Exit(code=2)
+
+    slug = study_path.stem if study_path.is_file() else study_path.name
+    final_out = out_dir or (Path("reports") / slug)
+    final_session = session_dir or (Path("sessions") / f"{slug}_api")
+
+    cfg = ReviewRunConfig(
+        study_path=study_path,
+        out_dir=final_out,
+        session_dir=final_session,
+        cache_dir=cache_dir,
+        chart_path=chart,
+        model=model,
+        api_key=resolved_key,
+        base_url=base_url,
+        reasoning_effort=reasoning_effort,
+        image_detail=image_detail,
+        prompt_extra=prompt,
+    )
+    res = run_api_review(cfg)
+    _json_out(asdict(res))

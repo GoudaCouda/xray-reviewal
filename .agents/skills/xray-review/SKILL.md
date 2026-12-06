@@ -25,6 +25,7 @@ Use this skill whenever asked to review DICOM radiographs (`xrays/.../*.dcm`) an
 - `uv run xray annotate <dcm> --out reports/<Patient>/<Date>/figures/<fig>.png [--crop x,y,w,h] [--preset ...] [--clahe ...] [--circle cx,cy,r:Label:#00E5FF] [--arrow tx,ty,tipx,tipy:Label:#FF3366] [--caliper x1,y1,x2,y2::#FFD166] [--scale-bar-mm 10]`
 - `uv run xray annotate --panel "a.png::Standard" --panel "b.png::CLAHE + Inverted" --out <combo.png>`
 - `uv run xray report reports/<Patient>/<Date>/report.md --study <study_dir>`
+- `uv run xray review <study_dir> --model gpt-4o [--base-url <url>] [--api-key <key>] [--reasoning-effort medium]` *(standalone uncapped OpenAI / OpenAI-compatible API runner)*
 
 ## 4-Pass Iterative Radiology Protocol
 

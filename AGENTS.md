@@ -18,3 +18,4 @@ This repository provides an iterative 16-bit DICOM veterinary radiology review C
 - Auto-framed citation figure (overview locator + zoom): `uv run xray cite <dcm> --out <png> --circle cx,cy,r:Label:#FF3366 --id C1 --scale-bar-mm 10`
 - Annotate figure: `uv run xray annotate <dcm> --out <png> --crop x,y,w,h --circle cx,cy,r:Label:#00E5FF`
 - Compile HTML report: `uv run xray report reports/<Patient>/<Date>/report.md --study <study_dir>`
+- Standalone API review (OpenAI or OpenAI-compatible): `uv run xray review <study_dir> --model gpt-4o [--base-url <url>] [--api-key <key>]`
