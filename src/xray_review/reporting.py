@@ -101,7 +101,7 @@ _HTML_TEMPLATE = Environment(autoescape=True).from_string("""<!DOCTYPE html>
         {% for v in views_meta %}
         <tr>
           <td>{{ v.view_name }}</td>
-          <td>{{ v.patient_name }} ({{ v.species }}, {{ v.patient_sex }})</td>
+          <td>{{ v.patient_name }} ({{ v.species }}{% if v.breed %}, {{ v.breed }}{% endif %}, {{ v.patient_sex }})</td>
           <td>{{ v.study_date }}</td>
           <td>{{ v.width }}&times;{{ v.height }}</td>
           <td>{{ v.kvp if v.kvp is not none else "—" }}</td>

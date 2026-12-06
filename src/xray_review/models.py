@@ -40,6 +40,7 @@ class ViewMetadata:
     window_width: float | None
     spacing: SpacingInfo
     intensity_percentiles: dict[str, float] = field(default_factory=dict)
+    breed: str = ""
 
 
 @dataclass
@@ -93,6 +94,12 @@ class ROIStats:
     percentiles: dict[str, float]
     effective_window_center: float
     effective_window_width: float
+    bits_stored: int = 16
+    window_low: float = 0.0
+    window_high: float = 0.0
+    effective_gamma: float = 1.0
+    clipped_black_pct: float = 0.0
+    clipped_white_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -163,6 +170,10 @@ class ROIComparisonResult:
     median_diff: float
     p90_diff: float
     mean_ratio: float | None
+    bits_stored: int = 16
+    study_dynamic_range: float = 0.0
+    diff_pct_of_range: float = 0.0
+    effect_size: float | None = None
 
 
 @dataclass(frozen=True)

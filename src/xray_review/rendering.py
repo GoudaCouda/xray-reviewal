@@ -24,7 +24,7 @@ _COLORMAPS: dict[str, int] = {
     "turbo": cv2.COLORMAP_TURBO,
 }
 
-_STATS_PERCENTILES = [1, 5, 25, 50, 75, 95, 99]
+_STATS_PERCENTILES = [1, 5, 25, 50, 75, 90, 95, 99]
 
 
 def _clamp_crop(crop: CropBox | None, width: int, height: int) -> CropBox:
@@ -156,6 +156,9 @@ def render_view_to_array(
     roi = view.pixels[crop.y : crop.y + crop.h, crop.x : crop.x + crop.w]
 
     low, high = _resolve_window(roi, params)
+    effective_gamma = 0.72 if (params.preset == "lung" and params.gamma == 1.0) else params.gamma
+    clipped_black_pct = float((roi <= low).mean() * 100.0) if roi.size else 0.0
+    clipped_white_pct = float((roi >= high).mean() * 100.0) if roi.size else 0.0
     pct_vals = np.percentile(roi, _STATS_PERCENTILES)
     roi_stats = ROIStats(
         crop=crop,
@@ -166,10 +169,15 @@ def render_view_to_array(
         percentiles={f"p{k}": float(v) for k, v in zip(_STATS_PERCENTILES, pct_vals)},
         effective_window_center=(low + high) / 2.0,
         effective_window_width=max(high - low, 1.0),
+        bits_stored=view.meta.bits_stored,
+        window_low=float(low),
+        window_high=float(high),
+        effective_gamma=float(effective_gamma),
+        clipped_black_pct=clipped_black_pct,
+        clipped_white_pct=clipped_white_pct,
     )
 
     norm = np.clip((roi - np.float32(low)) / np.float32(max(high - low, 1.0)), 0.0, 1.0)
-    effective_gamma = 0.72 if (params.preset == "lung" and params.gamma == 1.0) else params.gamma
     if effective_gamma != 1.0:
         norm = np.power(norm, np.float32(effective_gamma))
 

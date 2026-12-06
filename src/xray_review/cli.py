@@ -116,6 +116,7 @@ def inspect_cmd(
                 "patient_sex": meta.patient_sex,
                 "patient_weight_kg": meta.patient_weight_kg,
                 "species": meta.species,
+                "breed": meta.breed,
                 "study_date": meta.study_date,
             }
 

@@ -267,3 +267,43 @@ def test_run_dual_read_review_parallel_followup_and_adjudication(tmp_path):
         if part.get("type") == "image_url"
     ]
     assert len(main_init_imgs) >= 2 and all(u.startswith("data:image/png;base64,") for u in main_init_imgs)
+
+
+def test_agent_runner_supports_per_tool_low_detail_and_self_contained_prompts(tmp_path):
+    from xray_review.agent_runner import _SYSTEM_PROMPT
+
+    study = tmp_path / "study"
+    dcm = make_synthetic_dcm(study / "lat.dcm", np.linspace(16000, 48000, 120 * 160, dtype=np.uint16).reshape(120, 160))
+
+    responses = [
+        _make_fake_response(
+            tool_calls=[
+                ("c1", "render_view", {"dcm_path": str(dcm), "filename": "check_crop.png", "crop": [10, 10, 80, 80], "detail": "low"}),
+                ("c2", "cite_finding", {"dcm_path": str(dcm), "filename": "final_c1.png", "targets": [{"kind": "circle", "points": [[50, 50]], "radius": 15, "text": "Spot"}]}),
+            ]
+        ),
+        _make_fake_response(content="Done."),
+    ]
+    fake_client = _FakeOpenAIClient(responses)
+    cfg = ReviewRunConfig(
+        study_path=study,
+        out_dir=tmp_path / "report",
+        session_dir=tmp_path / "session",
+        cache_dir=tmp_path / "cache",
+        model="gpt-4o",
+        image_detail="high",
+    )
+    run_api_review(cfg, client=fake_client)
+
+    turn2_msgs = fake_client.recorded_messages[1]
+    details = [
+        part["image_url"]["detail"]
+        for m in turn2_msgs
+        if m.get("role") == "user" and isinstance(m.get("content"), list)
+        for part in m["content"]
+        if part.get("type") == "image_url"
+    ]
+    assert details == ["low", "high"]
+    assert "clipped_white_pct" in _SYSTEM_PROMPT
+    assert "detail" in _SYSTEM_PROMPT and "low" in _SYSTEM_PROMPT
+    assert "compare_rois" in _SYSTEM_PROMPT and "effect_size" in _SYSTEM_PROMPT

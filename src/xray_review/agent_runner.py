@@ -25,16 +25,17 @@ from xray_review.models import AnnotationSpec, CropBox, RenderParams
 from xray_review.rendering import render_dicom_view, render_foreground_tiles, render_window_sweep
 from xray_review.reporting import build_html_report
 
-_SYSTEM_PROMPT = """You are an iterative veterinary radiology review assistant operating on 16-bit DICOM radiographs.
-You have tools to inspect the study, render custom 16-bit crops (with coordinate grids), generate 2x2 multi-window sweeps, take calibrated measurements and Buchanan VHS scores (with visual previews), create auto-framed visual citation figures (`cite_finding`) and annotated figures (`annotate_view`), read optional clinical chart files, and compile the final Markdown + HTML report.
+_SYSTEM_PROMPT = """You are an independent diagnostic-style radiology review agent examining projection DICOM radiographs (veterinary or human). You have NO prior context about this study beyond what you extract from the DICOM files, optional clinical charts, and the images you render.
 
-Guidelines:
-- All `(x, y)` coordinates across crops, measurements, citations, and annotations use full-resolution source DICOM pixel coordinates read directly from gridded renders.
-- Source `.dcm` files are strictly read-only.
-- Every generated PNG is automatically shown back to you as an image after the tool call; inspect your crops, sweeps, tiles, measurement/ROI previews, and final figures visually before writing the report.
-- Use whichever windows (`survey`, `soft_tissue`, `lung`, `mediastinum`, `abdomen`, `bone`, inverted) and tools (`sweep_view`, `tile_view`, `compare_rois`, `measure_view`) best help you evaluate both aerated and denser overlapping regions and weigh competing interpretations evenly.
-- When `spacing.source == "ImagerPixelSpacing"`, note that millimeter values are detector-plane estimates subject to magnification and pair them with magnification-invariant ratios where helpful.
-- When ready, write `report.md` referencing your figures as `figures/<filename>` and compile `report.html` via `write_and_compile_report`.
+How this environment works:
+- Source `.dcm` files are strictly read-only high-bit-depth masters (`8-bit` to `16-bit`). Never attempt to modify them. Every render, crop, sweep, measurement, citation, and annotation is computed fresh from the cached raw pixel array so no contrast information is lost.
+- Unified coordinate system: Every `[x, y, w, h]` crop, measurement point, citation, and annotation uses **full-resolution source DICOM pixel coordinates** (`0..width`, `0..height`, top-left `(0, 0)`). Working renders include border coordinate rulers showing exact global source `(x, y)` coordinates—even when zoomed into a small crop—so you can read coordinates straight off the grid without offset math.
+- Reading contrast & clipping telemetry (`roi_stats`): Every `render_view` / `sweep_view` / `tile_view` returns `bits_stored`, `window_low`, `window_high`, `clipped_black_pct`, `clipped_white_pct`, and `percentiles` (`p1..p99`) for the requested crop. Use these numbers directly: if `clipped_white_pct` or `clipped_black_pct` is high, structures outside `[window_low, window_high]` are saturated pure white or pure black in that PNG—inspect the `percentiles` band and re-crop or adjust `--wc`/`--ww` or `--pmin`/`--pmax` to bring those hidden densities into mid-gray.
+- Controlling image token cost (`detail`): `inspect_study`, `render_view`, `sweep_view`, and `tile_view` accept an optional `detail` (`"low"` or `"high"`). Use `detail: "low"` (~512px) when you just want to verify a crop's framing or browse foreground `tile_view` panels before inspecting regions of interest at `detail: "high"`.
+- Objective ROI comparison (`compare_rois`): Compares raw pixel intensity between two regions (`box1` vs `box2`) and returns `bits_stored`, `diff_pct_of_range` (normalized against full-study `p99 - p1`), and `effect_size` (difference divided by pooled standard deviation). Remember that mild patient rotation/obliquity or rib/fat overlap can create real intensity differences without pathology, so treat ROI metrics as supporting evidence alongside orthogonal-view anatomy.
+- Measurements & magnification: When `spacing.source == "ImagerPixelSpacing"` (detector-plane), note that millimeter sizes overestimate true anatomy due to beam divergence, and pair linear sizes with magnification-invariant ratios (such as Buchanan VHS, cardiothoracic ratio, or organ-to-vertebra ratios).
+- Clinical reasoning & uncertainty: Keep an open, balanced differential. Note normal anatomical variants, conformation/breed/age context (when available in DICOM tags or charts), and 2D projection limits honestly—neither dismissing localized opacities with secondary structural signs as artifact without weighing alternatives, nor elevating single-view/normal structures into disease.
+- Visual verification & reporting: Visually inspect every generated image (including your final `cite_finding` / `annotate_view` figures) before writing `report.md` (linking `figures/<filename>`) and compiling `report.html` via `write_and_compile_report`.
 """
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -136,7 +137,10 @@ def _tool_schemas() -> list[dict[str, Any]]:
                 "description": "Inspect DICOM metadata, spacing, percentiles, discovered chart files, and render gridded full-study survey PNGs.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"render_survey": {"type": "boolean", "default": True}},
+                    "properties": {
+                        "render_survey": {"type": "boolean", "default": True},
+                        "detail": {"type": "string", "enum": ["low", "high"], "description": "Vision detail for survey PNGs."},
+                    },
                 },
             },
         },
@@ -163,6 +167,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "zoom": {"type": "number", "default": 1.0},
                         "grid": {"type": "boolean", "default": True},
                         "grid_step": {"type": "integer"},
+                        "detail": {"type": "string", "enum": ["low", "high"], "description": "Use 'low' for cheap crop-framing checks, 'high' for detailed reading."},
                     },
                     "required": ["dcm_path", "filename"],
                 },
@@ -182,6 +187,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "clahe": {"type": "number", "default": 0.0},
                         "zoom": {"type": "number", "default": 1.0},
                         "grid": {"type": "boolean", "default": True},
+                        "detail": {"type": "string", "enum": ["low", "high"]},
                     },
                     "required": ["dcm_path", "filename"],
                 },
@@ -297,6 +303,7 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "overlap": {"type": "number", "default": 0.15},
                         "preset": {"type": "string", "enum": ["survey", "bone", "lung", "soft_tissue", "abdomen", "mediastinum"], "default": "soft_tissue"},
                         "invert": {"type": "boolean", "default": False},
+                        "detail": {"type": "string", "enum": ["low", "high"], "description": "Use 'low' to scan tiles cheaply before zooming into targets at 'high'."},
                     },
                     "required": ["dcm_path", "subdir"],
                 },
@@ -347,11 +354,12 @@ def _execute_tool(
     state: dict[str, Any],
     *,
     figures_root: Path | None = None,
-) -> tuple[dict[str, Any], list[tuple[str, Path]]]:
+) -> tuple[dict[str, Any], list[tuple[str, Path, str | None]]]:
     work_dir = cfg.session_dir / "work"
     survey_dir = cfg.session_dir / "survey"
     figures_dir = figures_root if figures_root is not None else (cfg.out_dir / "figures")
-    images_to_attach: list[tuple[str, Path]] = []
+    images_to_attach: list[tuple[str, Path, str | None]] = []
+    req_detail: str | None = args.get("detail") if args.get("detail") in ("low", "high") else None
 
     if name == "inspect_study":
         dcms, charts = discover_study(cfg.study_path, chart_path=cfg.chart_path)
@@ -371,6 +379,7 @@ def _execute_tool(
                     "patient_sex": meta.patient_sex,
                     "patient_weight_kg": meta.patient_weight_kg,
                     "species": meta.species,
+                    "breed": meta.breed,
                     "study_date": meta.study_date,
                 }
             survey_png: str | None = None
@@ -379,7 +388,7 @@ def _execute_tool(
                 png_path = _safe_join(survey_dir, f"{idx:02d}_{clean_id}.png")
                 render_dicom_view(loaded, png_path, RenderParams(preset="survey", grid=True))
                 survey_png = str(png_path)
-                images_to_attach.append((f"Survey {meta.view_name} ({png_path.name})", png_path))
+                images_to_attach.append((f"Survey {meta.view_name} ({png_path.name})", png_path, req_detail))
             views_out.append(
                 {
                     "view_id": meta.view_id,
@@ -422,7 +431,7 @@ def _execute_tool(
             grid_step=args.get("grid_step"),
         )
         res = render_dicom_view(loaded, out_path, params)
-        images_to_attach.append((f"Render {out_path.name}", out_path))
+        images_to_attach.append((f"Render {out_path.name}", out_path, req_detail))
         return asdict(res), images_to_attach
 
     if name == "sweep_view":
@@ -437,7 +446,7 @@ def _execute_tool(
             zoom=float(args.get("zoom", 1.0)),
             grid=bool(args.get("grid", True)),
         )
-        images_to_attach.append((f"Sweep {out_path.name}", out_path))
+        images_to_attach.append((f"Sweep {out_path.name}", out_path, req_detail))
         return asdict(res), images_to_attach
 
     if name == "measure_view":
@@ -494,7 +503,7 @@ def _execute_tool(
             crop = _auto_crop_for_annotations(preview_specs, loaded.meta.width, loaded.meta.height, pad_scale=1.8)
             render_annotated_figure(loaded, prev_path, RenderParams(crop=crop, preset="soft_tissue"), preview_specs)
             out["preview_png"] = str(prev_path)
-            images_to_attach.append((f"Measure preview {prev_path.name}", prev_path))
+            images_to_attach.append((f"Measure preview {prev_path.name}", prev_path, None))
         return out, images_to_attach
 
     if name == "cite_finding":
@@ -520,7 +529,7 @@ def _execute_tool(
             scale_bar_mm=args.get("scale_bar_mm"),
             cite_id=args.get("cite_id"),
         )
-        images_to_attach.append((f"Citation figure figures/{out_path.name}", out_path))
+        images_to_attach.append((f"Citation figure figures/{out_path.name}", out_path, None))
         return asdict(res), images_to_attach
 
     if name == "annotate_view":
@@ -528,7 +537,7 @@ def _execute_tool(
         if args.get("panels"):
             panels = [(Path(p["path"]), p["caption"]) for p in args["panels"]]
             render_side_by_side(panels, out_path)
-            images_to_attach.append((f"Annotated panel figures/{out_path.name}", out_path))
+            images_to_attach.append((f"Annotated panel figures/{out_path.name}", out_path, None))
             return {"output_path": str(out_path), "panels": len(panels)}, images_to_attach
 
         loaded = load_dicom_view(Path(args["dcm_path"]), cache_dir=cfg.cache_dir)
@@ -550,7 +559,7 @@ def _execute_tool(
             scale_bar_mm=args.get("scale_bar_mm"),
             title=args.get("title"),
         )
-        images_to_attach.append((f"Annotated figure figures/{out_path.name}", out_path))
+        images_to_attach.append((f"Annotated figure figures/{out_path.name}", out_path, None))
         return asdict(res), images_to_attach
 
     if name == "read_chart_file":
@@ -560,7 +569,7 @@ def _execute_tool(
         if not target.is_file():
             raise FileNotFoundError(f"Chart file not found: {target}")
         if target.suffix.lower() in _IMAGE_SUFFIXES:
-            images_to_attach.append((f"Chart image {target.name}", target))
+            images_to_attach.append((f"Chart image {target.name}", target, None))
             return {"path": str(target), "kind": "image", "attached": True}, images_to_attach
         return {"path": str(target), "kind": "text", "content": target.read_text(encoding="utf-8", errors="replace")}, []
 
@@ -578,7 +587,7 @@ def _execute_tool(
             grid=True,
         )
         for t in tiles:
-            images_to_attach.append((f"Tile {t.output_path.name}", t.output_path))
+            images_to_attach.append((f"Tile {t.output_path.name}", t.output_path, req_detail))
         return {"view_id": loaded.meta.view_id, "tiles": [asdict(t) for t in tiles]}, images_to_attach
 
     if name == "compare_rois":
@@ -606,7 +615,7 @@ def _execute_tool(
             crop = _auto_crop_for_annotations(specs, loaded.meta.width, loaded.meta.height, pad_scale=1.8)
             render_annotated_figure(loaded, prev_path, RenderParams(crop=crop, preset="mediastinum"), specs)
             out["preview_png"] = str(prev_path)
-            images_to_attach.append((f"ROI comparison {prev_path.name}", prev_path))
+            images_to_attach.append((f"ROI comparison {prev_path.name}", prev_path, None))
         return out, images_to_attach
 
     if name == "write_and_compile_report":
@@ -650,9 +659,9 @@ def _run_agent_loop(
     *,
     figures_root: Path | None = None,
     log_prefix: str = "",
-) -> tuple[str, int, dict[str, int], list[tuple[str, Path]]]:
+) -> tuple[str, int, dict[str, int], list[tuple[str, Path, str | None]]]:
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    produced_citations: list[tuple[str, Path]] = []
+    produced_citations: list[tuple[str, Path, str | None]] = []
     turns = 0
 
     while True:
@@ -690,7 +699,7 @@ def _run_agent_loop(
             )
             return msg.content or "", turns, usage_totals, produced_citations
 
-        pending_images: list[tuple[str, Path]] = []
+        pending_images: list[tuple[str, Path, str | None]] = []
         for tc in tool_calls:
             fn_name = tc.function.name
             try:
@@ -722,12 +731,12 @@ def _run_agent_loop(
             content_parts: list[dict[str, Any]] = [
                 {"type": "text", "text": "Attached rendered image(s) from the tool call(s) above for visual inspection:"}
             ]
-            for caption, img_path in pending_images:
+            for caption, img_path, detail_override in pending_images:
                 content_parts.append({"type": "text", "text": f"Image: {caption}"})
                 content_parts.append(
                     {
                         "type": "image_url",
-                        "image_url": {"url": _encode_image_data_url(img_path), "detail": cfg.image_detail},
+                        "image_url": {"url": _encode_image_data_url(img_path), "detail": detail_override or cfg.image_detail},
                     }
                 )
             messages.append({"role": "user", "content": content_parts})
@@ -942,7 +951,7 @@ def run_dual_read_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> 
 
     synth_user_parts: list[dict[str, Any]] = [{"type": "text", "text": synth_text}]
     for r in (ra, rb):
-        for caption, img_path in r["citations"]:
+        for caption, img_path, _ in r["citations"]:
             if img_path.is_file():
                 synth_user_parts.append({"type": "text", "text": f"{r['label']} citation: {caption}"})
                 synth_user_parts.append(

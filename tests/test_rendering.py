@@ -139,3 +139,15 @@ def test_render_foreground_tiles_trims_air_and_covers_with_overlap(tmp_path):
     # Adjacent horizontal tiles must overlap in source X
     t0, t1 = results[0].source_crop, results[1].source_crop
     assert t0.x + t0.w > t1.x
+
+
+def test_roi_stats_reports_clipping_and_window_bounds(tmp_path):
+    img = np.linspace(10000, 50000, 100 * 100, dtype=np.uint16).reshape(100, 100)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "clip_stats.dcm", img), cache_dir=tmp_path / "cache")
+    _, _, stats, _, _ = render_view_to_array(view, RenderParams(pmin=20.0, pmax=75.0))
+    assert stats.bits_stored == 16
+    assert stats.window_low < stats.window_high
+    assert stats.clipped_black_pct == pytest.approx(20.0, abs=2.0)
+    assert stats.clipped_white_pct == pytest.approx(25.0, abs=2.0)
+    assert "p90" in stats.percentiles
+    assert stats.effective_gamma == pytest.approx(1.0)

@@ -101,3 +101,22 @@ def test_render_citation_figure_auto_crops_with_overview_locator(tmp_path):
     w, h = Image.open(out).size
     # Side-by-side overview locator + zoomed detail is wider than the detail crop alone
     assert w > res.source_crop.w * 1.5 and h > 0
+
+
+def test_annotation_typography_scales_with_large_crop(tmp_path):
+    from xray_review.annotations import _annotation_scale
+
+    assert _annotation_scale(400, 300) == 1.0
+    assert _annotation_scale(1800, 1500) >= 2.0
+
+    img = np.full((1500, 1800), 22000, dtype=np.uint16)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "big.dcm", img), cache_dir=tmp_path / "cache")
+    out = tmp_path / "big_ann.png"
+    res = render_annotated_figure(
+        view,
+        out,
+        RenderParams(preset="soft_tissue", max_dim=1800),
+        [AnnotationSpec(kind="circle", points=[(900, 750)], radius=120, text="Scaled Label")],
+        scale_bar_mm=20.0,
+    )
+    assert out.exists() and res.image_width == 1800

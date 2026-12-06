@@ -69,6 +69,19 @@ def test_rgb_secondary_capture_dicom_converted_to_2d_luminance(tmp_path):
     assert loaded.pixels[10, 10] > loaded.pixels[10, 50]
 
 
+def test_load_dicom_view_extracts_breed(tmp_path):
+    import pydicom
+
+    arr = np.full((32, 32), 20000, dtype=np.uint16)
+    dcm = make_synthetic_dcm(tmp_path / "pug.dcm", arr)
+    ds = pydicom.dcmread(dcm)
+    ds.PatientBreedDescription = "Pug"
+    pydicom.dcmwrite(dcm, ds, enforce_file_format=True)
+
+    loaded = load_dicom_view(dcm, cache_dir=tmp_path / "cache")
+    assert loaded.meta.breed == "Pug"
+
+
 def test_discover_study_finds_parent_and_study_charts(tmp_path):
     patient_dir = tmp_path / "xrays" / "Tootsie"
     study_dir = patient_dir / "20261205"

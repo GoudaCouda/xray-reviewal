@@ -5,7 +5,8 @@ This repository provides an iterative 16-bit DICOM veterinary radiology review C
 ## Core Rules
 - **Source `.dcm` files under `xrays/` are strictly read-only.** Never modify, overwrite, or resave them.
 - **Always render from 16-bit source:** Use `uv run xray render` or `uv run xray annotate` against the `.dcm` file (backed by `.xray_cache/`), never by re-processing an exported 8-bit PNG.
-- **Unified source-pixel coordinates:** All `--crop`, `measure`, and `annotate` `(x, y)` coordinates use full-resolution source DICOM pixel coordinates (`0..width`, `0..height`). Read coordinates directly from gridded working PNGs.
+- **Unified source-pixel coordinates:** All `--crop`, `measure`, `cite`, and `annotate` `(x, y)` coordinates use full-resolution source DICOM pixel coordinates (`0..width`, `0..height`). Read coordinates directly from gridded working PNGs.
+- **Check contrast telemetry:** `render`/`sweep`/`tile` return `roi_stats` (`bits_stored`, `window_low`, `window_high`, `clipped_black_pct`, `clipped_white_pct`, `percentiles`) so you can see when dense or aerated zones clip and target them with custom windows; `compare-roi` returns `diff_pct_of_range` and `effect_size`.
 - **Verify every report figure visually:** Inspect every `figures/*.png` via `read_file` before compiling `report.html`.
 - **Keep patient data private:** `xrays/`, `reports/`, `sessions/`, and `.xray_cache/` are git-ignored. Never force-add patient files.
 

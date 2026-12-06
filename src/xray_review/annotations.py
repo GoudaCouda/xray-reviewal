@@ -96,6 +96,10 @@ def _draw_caliper(
     draw.line([(p2[0] - nx, p2[1] - ny), (p2[0] + nx, p2[1] + ny)], fill=color_rgba, width=width)
 
 
+def _annotation_scale(w: int, h: int) -> float:
+    return max(1.0, min(2.4, max(w, h) / 750.0))
+
+
 def _load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     for name in ("arial.ttf", "DejaVuSans.ttf"):
         try:
@@ -142,14 +146,16 @@ def render_annotated_figure(
     w, h = base_img.size
 
     ss = 2
+    ui = _annotation_scale(w, h)
     overlay = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = _load_font(13 * ss)
+    font = _load_font(int(round(13 * ui)) * ss)
+    pill_offset = int(round(24 * ui)) * ss
 
     for ann in annotations:
         r, g, b = ImageColor.getrgb(ann.color)
         rgba = (r, g, b, 245)
-        lw = max(1, ann.thickness * ss)
+        lw = max(1, int(round(ann.thickness * ui)) * ss)
 
         if ann.kind == "circle" and ann.points and ann.radius is not None:
             cx, cy = _to_canvas(ann.points[0], crop, scale_x, scale_y, ss)
@@ -157,7 +163,7 @@ def render_annotated_figure(
             ry = ann.radius * scale_y * ss
             draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], outline=rgba, width=lw)
             if ann.text:
-                _draw_pill(draw, (cx - rx, cy - ry - 24 * ss), ann.text, rgba, font, w * ss, h * ss, ss)
+                _draw_pill(draw, (cx - rx, cy - ry - pill_offset), ann.text, rgba, font, w * ss, h * ss, ss)
 
         elif ann.kind == "ellipse" and ann.points and ann.rx is not None and ann.ry is not None:
             cx, cy = _to_canvas(ann.points[0], crop, scale_x, scale_y, ss)
@@ -165,7 +171,7 @@ def render_annotated_figure(
             ry = ann.ry * scale_y * ss
             draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], outline=rgba, width=lw)
             if ann.text:
-                _draw_pill(draw, (cx - rx, cy - ry - 24 * ss), ann.text, rgba, font, w * ss, h * ss, ss)
+                _draw_pill(draw, (cx - rx, cy - ry - pill_offset), ann.text, rgba, font, w * ss, h * ss, ss)
 
         elif ann.kind == "box" and len(ann.points) >= 2:
             x1, y1 = _to_canvas(ann.points[0], crop, scale_x, scale_y, ss)
@@ -174,14 +180,14 @@ def render_annotated_figure(
             ty, by = min(y1, y2), max(y1, y2)
             draw.rectangle([lx, ty, rx_, by], outline=rgba, width=lw)
             if ann.text:
-                _draw_pill(draw, (lx, ty - 24 * ss), ann.text, rgba, font, w * ss, h * ss, ss)
+                _draw_pill(draw, (lx, ty - pill_offset), ann.text, rgba, font, w * ss, h * ss, ss)
 
         elif ann.kind == "arrow" and len(ann.points) >= 2:
             tail = _to_canvas(ann.points[0], crop, scale_x, scale_y, ss)
             tip = _to_canvas(ann.points[1], crop, scale_x, scale_y, ss)
             _draw_arrow(draw, tail, tip, rgba, lw, ss)
             if ann.text:
-                _draw_pill(draw, (tail[0], tail[1] - 12 * ss), ann.text, rgba, font, w * ss, h * ss, ss)
+                _draw_pill(draw, (tail[0], tail[1] - int(round(12 * ui)) * ss), ann.text, rgba, font, w * ss, h * ss, ss)
 
         elif ann.kind == "caliper" and len(ann.points) >= 2:
             c1 = _to_canvas(ann.points[0], crop, scale_x, scale_y, ss)
@@ -195,7 +201,7 @@ def render_annotated_figure(
                     label = f"{dist.distance_mm:.1f} mm{suffix}"
                 else:
                     label = f"{dist.distance_px:.0f} px"
-            mid = ((c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0 + 8 * ss)
+            mid = ((c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0 + int(round(8 * ui)) * ss)
             _draw_pill(draw, mid, label, rgba, font, w * ss, h * ss, ss)
 
         elif ann.kind == "label" and ann.points and ann.text:
@@ -205,17 +211,17 @@ def render_annotated_figure(
     if scale_bar_mm is not None and view.meta.spacing.col_mm is not None:
         bar_px = (scale_bar_mm / view.meta.spacing.col_mm) * scale_x * ss
         if 8 * ss <= bar_px <= w * ss * 0.6:
-            margin_x = 16 * ss
-            margin_y = 18 * ss
+            margin_x = int(round(16 * ui)) * ss
+            margin_y = int(round(18 * ui)) * ss
             x2 = w * ss - margin_x
             x1 = x2 - bar_px
             y_bar = h * ss - margin_y
-            draw.line([(x1 - 2 * ss, y_bar), (x2 + 2 * ss, y_bar)], fill=(12, 16, 22, 230), width=7 * ss)
-            draw.line([(x1, y_bar), (x2, y_bar)], fill=(255, 255, 255, 245), width=3 * ss)
+            draw.line([(x1 - 2 * ss, y_bar), (x2 + 2 * ss, y_bar)], fill=(12, 16, 22, 230), width=max(3, int(round(7 * ui))) * ss)
+            draw.line([(x1, y_bar), (x2, y_bar)], fill=(255, 255, 255, 245), width=max(2, int(round(3 * ui))) * ss)
             suffix = "*" if view.meta.spacing.source == "ImagerPixelSpacing" else ""
             _draw_pill(
                 draw,
-                (x1, y_bar - 26 * ss),
+                (x1, y_bar - int(round(28 * ui)) * ss),
                 f"{scale_bar_mm:g} mm{suffix}",
                 (255, 255, 255, 220),
                 font,

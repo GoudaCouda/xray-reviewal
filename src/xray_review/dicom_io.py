@@ -12,7 +12,8 @@ import pydicom
 
 from xray_review.models import LoadedView, SpacingInfo, ViewMetadata
 
-_PERCENTILE_KEYS = [0, 1, 5, 25, 50, 75, 95, 99, 100]
+_PERCENTILE_KEYS = [0, 1, 5, 25, 50, 75, 90, 95, 99, 100]
+_CACHE_VERSION = "v2"
 _CHART_SUFFIXES = {".md", ".txt", ".pdf", ".json", ".png", ".jpg", ".jpeg", ".webp", ".csv"}
 
 
@@ -59,8 +60,12 @@ def _extract_spacing(ds: pydicom.Dataset) -> SpacingInfo:
 
 def _cache_key(dcm_path: Path) -> str:
     st = dcm_path.stat()
-    raw = f"{dcm_path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    raw = f"{_CACHE_VERSION}|{dcm_path.resolve()}|{st.st_size}|{stat_mtime(st)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def stat_mtime(st: Any) -> int:
+    return int(st.st_mtime_ns)
 
 
 def _meta_to_dict(meta: ViewMetadata) -> dict[str, Any]:
@@ -85,6 +90,7 @@ def _meta_from_dict(d: dict[str, Any]) -> ViewMetadata:
         patient_sex=d["patient_sex"],
         patient_weight_kg=d["patient_weight_kg"],
         species=d["species"],
+        breed=d.get("breed", ""),
         study_date=d["study_date"],
         kvp=d["kvp"],
         window_center=d["window_center"],
@@ -169,6 +175,7 @@ def load_dicom_view(dcm_path: Path, cache_dir: Path = Path(".xray_cache")) -> Lo
         patient_sex=str(getattr(ds, "PatientSex", "")).strip(),
         patient_weight_kg=_safe_float(getattr(ds, "PatientWeight", None)),
         species=str(getattr(ds, "PatientSpeciesDescription", "")).strip(),
+        breed=str(getattr(ds, "PatientBreedDescription", "")).strip(),
         study_date=str(getattr(ds, "StudyDate", "")).strip(),
         kvp=_safe_float(getattr(ds, "KVP", None)),
         window_center=wc,

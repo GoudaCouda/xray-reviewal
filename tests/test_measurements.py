@@ -74,3 +74,15 @@ def test_compare_rois_detects_asymmetric_16bit_density(tmp_path):
     assert cmp_res.mean_diff == pytest.approx(9000.0)
     assert cmp_res.median_diff == pytest.approx(9000.0)
     assert cmp_res.mean_ratio == pytest.approx(31000.0 / 22000.0, rel=1e-3)
+    assert cmp_res.bits_stored == 16
+    assert cmp_res.study_dynamic_range > 0.0
+    assert cmp_res.diff_pct_of_range == pytest.approx((9000.0 / cmp_res.study_dynamic_range) * 100.0, rel=1e-2)
+    assert cmp_res.effect_size is None  # zero std inside both uniform boxes
+
+    # With realistic texture variance, effect_size is finite and positive
+    rng = np.random.default_rng(7)
+    noisy = rng.normal(22000, 500, size=(120, 160)).clip(1000, 60000).astype(np.uint16)
+    noisy[20:60, 90:130] = rng.normal(26000, 500, size=(40, 40)).clip(1000, 60000).astype(np.uint16)
+    view_n = load_dicom_view(make_synthetic_dcm(tmp_path / "asym_n.dcm", noisy), cache_dir=tmp_path / "cache")
+    cmp_n = compare_rois(view_n, CropBox(20, 20, 40, 40), CropBox(90, 20, 40, 40))
+    assert cmp_n.effect_size is not None and cmp_n.effect_size > 5.0

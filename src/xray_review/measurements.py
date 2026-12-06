@@ -188,6 +188,17 @@ def compare_rois(
     median_diff = s2["median"] - s1["median"]
     p90_diff = s2["p90"] - s1["p90"]
     mean_ratio = (s2["mean"] / s1["mean"]) if abs(s1["mean"]) > 1e-6 else None
+
+    p1 = view.meta.intensity_percentiles.get("p1")
+    p99 = view.meta.intensity_percentiles.get("p99")
+    if p1 is None or p99 is None:
+        p1_f, p99_f = np.percentile(view.pixels, [1, 99])
+        p1, p99 = float(p1_f), float(p99_f)
+    dynamic_range = max(float(p99) - float(p1), 1.0)
+    diff_pct_of_range = (mean_diff / dynamic_range) * 100.0
+    pooled_std = math.sqrt((s1["std"] ** 2 + s2["std"] ** 2) / 2.0)
+    effect_size = (mean_diff / pooled_std) if pooled_std > 1e-6 else None
+
     return ROIComparisonResult(
         box1=c1,
         box2=c2,
@@ -199,4 +210,8 @@ def compare_rois(
         median_diff=median_diff,
         p90_diff=p90_diff,
         mean_ratio=mean_ratio,
+        bits_stored=view.meta.bits_stored,
+        study_dynamic_range=dynamic_range,
+        diff_pct_of_range=diff_pct_of_range,
+        effect_size=effect_size,
     )

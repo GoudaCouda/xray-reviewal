@@ -10,10 +10,11 @@ Use this skill whenever asked to review DICOM radiographs (`xrays/.../*.dcm`) an
 ## Non-Negotiable Rules
 
 1. **Never modify source `.dcm` files.** All inspection, caching, rendering, and annotation is strictly read-only on `xrays/`.
-2. **Never re-window an exported 8-bit PNG.** Always run `uv run xray render` or `uv run xray annotate` against the `.dcm` path so every contrast/zoom tweak originates from the cached 16-bit array.
-3. **Unified Source-Pixel Coordinates:** Every `--crop`, `measure`, and `annotate` coordinate `(x, y)` is in **full-resolution source DICOM pixels** (`0..width`, `0..height`, top-left origin). Read `(x, y)` directly off gridded working PNGs—even on zoomed crops, the border rulers show global source `(x, y)` coordinates.
-4. **Visual Verification Gate for Annotations:** Never include a figure in a report without inspecting the generated PNG via `read_file` to confirm circles, arrows, calipers, and labels land accurately on the intended anatomy. If an annotation is off, re-run `xray annotate` with corrected coordinates.
-5. **Magnification Caveat:** When `spacing.source == "ImagerPixelSpacing"` (e.g., `0.139 mm/px`), always state that millimeter sizes are detector-plane measurements subject to radiographic magnification, and pair them with magnification-invariant ratios (such as Buchanan VHS) where applicable.
+2. **Never re-window an exported 8-bit PNG.** Always run `uv run xray render` or `uv run xray annotate` against the `.dcm` path so every contrast/zoom tweak originates from the raw cached pixel array.
+3. **Unified Source-Pixel Coordinates:** Every `--crop`, `measure`, `cite`, and `annotate` coordinate `(x, y)` is in **full-resolution source DICOM pixels** (`0..width`, `0..height`, top-left origin). Read `(x, y)` directly off gridded working PNGs—even on zoomed crops, the border rulers show global source `(x, y)` coordinates.
+4. **Use Contrast & Symmetry Telemetry:** Check `roi_stats` (`bits_stored`, `window_low`, `window_high`, `clipped_black_pct`, `clipped_white_pct`, `percentiles`) returned by `render` / `sweep` / `tile` to spot saturated white/black zones and pick targeted intensity bands (`--pmin`/`--pmax` or `--wc`/`--ww`). On `compare-roi`, interpret `diff_pct_of_range` and `effect_size` alongside patient rotation and anatomy.
+5. **Visual Verification Gate for Annotations:** Inspect every generated publication figure via `read_file` to confirm circles, arrows, calipers, and labels land accurately on the intended anatomy before compiling `report.html`.
+6. **Magnification Caveat:** When `spacing.source == "ImagerPixelSpacing"`, state that millimeter sizes are detector-plane estimates subject to radiographic magnification, and pair them with magnification-invariant ratios where applicable.
 
 ## CLI Quick Reference
 
