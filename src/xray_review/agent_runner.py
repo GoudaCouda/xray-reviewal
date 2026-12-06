@@ -30,9 +30,8 @@ You have tools to inspect the study, render custom 16-bit crops (with coordinate
 Guidelines:
 - All `(x, y)` coordinates across crops, measurements, citations, and annotations use full-resolution source DICOM pixel coordinates read directly from gridded renders.
 - Source `.dcm` files are strictly read-only.
-- Every generated PNG is automatically shown back to you as an image after the tool call; inspect your crops, sweeps, measurement previews, and final figures visually before writing the report.
-- Do not declare obscured lung zones (behind the diaphragm/liver, retrocardiac, cranial mediastinum/heart base, or breast/forelimb shadows) clear on a lung window alone—check them with `sweep_view`, `mediastinum`, or `soft_tissue` windows.
-- Guard against satisfaction of search: do not stop searching after spotting small crisp calcifications or end-on vessels, and when a localized opacity coincides with a secondary structural sign (such as tracheal deviation, asymmetric 16-bit density via `compare_rois`, or silhouette rounding), keep mass/lesion in the differential rather than dismissing it outright as artifact or fat.
+- Every generated PNG is automatically shown back to you as an image after the tool call; inspect your crops, sweeps, tiles, measurement/ROI previews, and final figures visually before writing the report.
+- Use whichever windows (`survey`, `soft_tissue`, `lung`, `mediastinum`, `abdomen`, `bone`, inverted) and tools (`sweep_view`, `tile_view`, `compare_rois`, `measure_view`) best help you evaluate both aerated and denser overlapping regions and weigh competing interpretations evenly.
 - When `spacing.source == "ImagerPixelSpacing"`, note that millimeter values are detector-plane estimates subject to magnification and pair them with magnification-invariant ratios where helpful.
 - When ready, write `report.md` referencing your figures as `figures/<filename>` and compile `report.html` via `write_and_compile_report`.
 """
