@@ -88,3 +88,16 @@ def test_partial_window_and_zero_max_dim_handling(tmp_path):
 
     rgb, *_ = render_view_to_array(view, RenderParams(max_dim=0))
     assert rgb.shape == (80, 100, 3)
+
+
+def test_render_window_sweep_creates_2x2_contact_sheet(tmp_path):
+    from xray_review.rendering import render_window_sweep
+
+    img = np.linspace(16000, 48000, 160 * 200, dtype=np.uint16).reshape(160, 200)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "sw.dcm", img), cache_dir=tmp_path / "cache")
+    out = tmp_path / "sweep.png"
+    res = render_window_sweep(view, out, crop=CropBox(20, 20, 80, 60), grid=True)
+    assert out.exists()
+    w, h = Image.open(out).size
+    assert w > 160 and h > 120
+    assert res.source_crop == CropBox(20, 20, 80, 60)

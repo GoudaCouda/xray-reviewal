@@ -77,3 +77,27 @@ def test_malformed_annotation_raises_value_error(tmp_path):
             RenderParams(),
             [AnnotationSpec(kind="box", points=[(50, 50)])],
         )
+
+
+def test_render_citation_figure_auto_crops_with_overview_locator(tmp_path):
+    from xray_review.annotations import render_citation_figure
+
+    img = np.full((300, 400), 22000, dtype=np.uint16)
+    view = load_dicom_view(make_synthetic_dcm(tmp_path / "cite.dcm", img), cache_dir=tmp_path / "cache")
+    out = tmp_path / "cite_c1.png"
+    res = render_citation_figure(
+        view,
+        out,
+        RenderParams(preset="soft_tissue"),
+        [AnnotationSpec(kind="circle", points=[(200, 150)], radius=20, text="Spot")],
+        cite_id="C1",
+        inset=True,
+        scale_bar_mm=5.0,
+    )
+    assert out.exists()
+    assert res.source_crop.w < 400 and res.source_crop.h < 300
+    assert res.source_crop.x < 200 < res.source_crop.x + res.source_crop.w
+    assert res.source_crop.y < 150 < res.source_crop.y + res.source_crop.h
+    w, h = Image.open(out).size
+    # Side-by-side overview locator + zoomed detail is wider than the detail crop alone
+    assert w > res.source_crop.w * 1.5 and h > 0

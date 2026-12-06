@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -8,11 +9,16 @@ from typing import Any, Literal, Optional
 import typer
 from PIL import ImageColor
 
-from xray_review.annotations import render_annotated_figure, render_side_by_side
+from xray_review.annotations import (
+    _auto_crop_for_annotations,
+    render_annotated_figure,
+    render_citation_figure,
+    render_side_by_side,
+)
 from xray_review.dicom_io import discover_study, load_dicom_view
 from xray_review.measurements import compute_vhs, measure_distance, measure_ratio
 from xray_review.models import AnnotationSpec, CropBox, RenderParams
-from xray_review.rendering import render_dicom_view
+from xray_review.rendering import render_dicom_view, render_window_sweep
 from xray_review.reporting import build_html_report
 
 app = typer.Typer(
@@ -113,7 +119,8 @@ def inspect_cmd(
 
         survey_png: str | None = None
         if survey:
-            png_path = survey_dir / f"{idx:02d}_{meta.view_id}.png"
+            clean_id = re.sub(r"^\d+_", "", meta.view_id)
+            png_path = survey_dir / f"{idx:02d}_{clean_id}.png"
             render_dicom_view(loaded, png_path, RenderParams(preset="survey", grid=True))
             survey_png = str(png_path)
 
@@ -188,6 +195,33 @@ def render_cmd(
     _json_out(asdict(res))
 
 
+@app.command("sweep")
+def sweep_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    out: Path = typer.Option(..., "--out", help="Output 2x2 contact-sheet PNG path."),
+    crop: Optional[str] = typer.Option(None, "--crop", help="Source crop x,y,w,h."),
+    clahe: float = typer.Option(0.0, "--clahe", help="Optional 16-bit CLAHE clip limit."),
+    zoom: float = typer.Option(1.0, "--zoom", help="Zoom scale factor per tile."),
+    max_dim: Optional[int] = typer.Option(1100, "--max-dim", help="Max dimension per tile."),
+    grid: bool = typer.Option(True, "--grid/--no-grid", help="Overlay source-pixel coordinate grid on tiles."),
+    grid_step: Optional[int] = typer.Option(None, "--grid-step", help="Grid spacing in source pixels."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Render a 2x2 multi-window contact sheet (soft_tissue, lung, bone, inverted) from 16-bit source."""
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    res = render_window_sweep(
+        loaded,
+        out,
+        crop=_parse_crop(crop),
+        clahe_clip=clahe,
+        zoom=zoom,
+        max_dim=max_dim,
+        grid=grid,
+        grid_step=grid_step,
+    )
+    _json_out(asdict(res))
+
+
 @app.command("measure")
 def measure_cmd(
     dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
@@ -200,11 +234,13 @@ def measure_cmd(
     vhs_short: Optional[str] = typer.Option(None, "--vhs-short", help="Cardiac short axis x1,y1,x2,y2."),
     vhs_spine: Optional[str] = typer.Option(None, "--vhs-spine", help="T4+ vertebral landmarks x1,y1;x2,y2;..."),
     vhs_vertebrae: float = typer.Option(1.0, "--vhs-vertebrae", help="Vertebra count when 2 spine points given."),
+    preview: Optional[Path] = typer.Option(None, "--preview", help="Optional verification PNG plotting measured calipers/landmarks."),
     cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
 ) -> None:
     """Compute calibrated distance, anatomical ratio, and/or Buchanan VHS."""
     loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
     out: dict[str, Any] = {"view_id": loaded.meta.view_id}
+    preview_specs: list[AnnotationSpec] = []
 
     if (p1 is None) != (p2 is None):
         raise typer.BadParameter("Both --p1 and --p2 must be provided together.")
@@ -221,30 +257,41 @@ def measure_cmd(
         pt1 = _parse_point(p1)
         pt2 = _parse_point(p2)
         out["distance"] = asdict(measure_distance(pt1, pt2, loaded.meta.spacing))
+        preview_specs.append(AnnotationSpec(kind="caliper", points=[pt1, pt2], color="#00E5FF"))
         if den_p1 and den_p2:
+            dpt1, dpt2 = _parse_point(den_p1), _parse_point(den_p2)
             out["ratio"] = asdict(
-                measure_ratio(pt1, pt2, _parse_point(den_p1), _parse_point(den_p2), loaded.meta.spacing, label=label)
+                measure_ratio(pt1, pt2, dpt1, dpt2, loaded.meta.spacing, label=label)
             )
+            preview_specs.append(AnnotationSpec(kind="caliper", points=[dpt1, dpt2], color="#FFD166"))
 
     if vhs_long and vhs_short and vhs_spine:
         lp1, lp2 = _parse_segment(vhs_long)
         sp1, sp2 = _parse_segment(vhs_short)
         spine_pts = [_parse_point(item) for item in vhs_spine.split(";") if item.strip()]
-        out["vhs"] = asdict(
-            compute_vhs(
-                long_p1=lp1,
-                long_p2=lp2,
-                short_p1=sp1,
-                short_p2=sp2,
-                spine_points=spine_pts,
-                spacing=loaded.meta.spacing,
-                n_vertebrae=vhs_vertebrae,
-            )
+        vhs_res = compute_vhs(
+            long_p1=lp1,
+            long_p2=lp2,
+            short_p1=sp1,
+            short_p2=sp2,
+            spine_points=spine_pts,
+            spacing=loaded.meta.spacing,
+            n_vertebrae=vhs_vertebrae,
         )
+        out["vhs"] = asdict(vhs_res)
+        preview_specs.append(AnnotationSpec(kind="caliper", points=[lp1, lp2], text=f"L {vhs_res.long_axis_v:.2f}v", color="#00E5FF"))
+        preview_specs.append(AnnotationSpec(kind="caliper", points=[sp1, sp2], text=f"S {vhs_res.short_axis_v:.2f}v", color="#FFD166"))
+        for idx, pt in enumerate(spine_pts):
+            preview_specs.append(AnnotationSpec(kind="circle", points=[pt], radius=6.0, text=f"T{4 + idx}" if idx in (0, len(spine_pts) - 1) else None, color="#38BDF8", thickness=2))
 
     if len(out) == 1:
         typer.echo("Provide --p1/--p2 and/or --vhs-long/--vhs-short/--vhs-spine.", err=True)
         raise typer.Exit(code=2)
+
+    if preview is not None and preview_specs:
+        crop = _auto_crop_for_annotations(preview_specs, loaded.meta.width, loaded.meta.height, pad_scale=1.8)
+        render_annotated_figure(loaded, preview, RenderParams(crop=crop, preset="soft_tissue"), preview_specs)
+        out["preview_png"] = str(preview)
 
     _json_out(out)
 
@@ -279,12 +326,16 @@ def annotate_cmd(
     side_by_side: Optional[str] = typer.Option(
         None, "--side-by-side", help="Comma-separated panel1.png::Caption1,panel2.png::Caption2"
     ),
+    panel: list[str] = typer.Option(
+        [], "--panel", help="Repeatable comma-safe side-by-side panel: path.png::Caption"
+    ),
     cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
 ) -> None:
     """Render a clean, visually verifiable annotated reference figure or side-by-side panel."""
-    if side_by_side:
+    if panel or side_by_side:
         panels: list[tuple[Path, str]] = []
-        for entry in side_by_side.split(","):
+        raw_entries = list(panel) if panel else side_by_side.split(",")  # type: ignore[union-attr]
+        for entry in raw_entries:
             if "::" in entry:
                 p_str, cap = entry.split("::", 1)
             else:
@@ -369,6 +420,94 @@ def annotate_cmd(
         specs,
         scale_bar_mm=scale_bar_mm,
         title=title,
+    )
+    _json_out(asdict(res))
+
+
+@app.command("cite")
+def cite_cmd(
+    dcm_path: Path = typer.Argument(..., help="Path to source .dcm file."),
+    out: Path = typer.Option(..., "--out", help="Output citation PNG path."),
+    crop: Optional[str] = typer.Option(None, "--crop", help="Optional manual source crop x,y,w,h (auto-framed if omitted)."),
+    wc: Optional[float] = typer.Option(None, "--wc", help="Explicit window center."),
+    ww: Optional[float] = typer.Option(None, "--ww", help="Explicit window width."),
+    pmin: Optional[float] = typer.Option(None, "--pmin", help="ROI lower percentile."),
+    pmax: Optional[float] = typer.Option(None, "--pmax", help="ROI upper percentile."),
+    preset: Optional[Literal["survey", "bone", "lung", "soft_tissue", "abdomen"]] = typer.Option(
+        "soft_tissue", "--preset", help="Windowing preset."
+    ),
+    clahe: float = typer.Option(0.0, "--clahe", help="16-bit CLAHE clip limit."),
+    gamma: float = typer.Option(1.0, "--gamma", help="Gamma correction."),
+    invert: bool = typer.Option(False, "--invert", help="Invert grayscale."),
+    zoom: float = typer.Option(1.5, "--zoom", help="Zoom scale factor on detail panel."),
+    circle: list[str] = typer.Option([], "--circle", help="cx,cy,r[:label[:color]]"),
+    ellipse: list[str] = typer.Option([], "--ellipse", help="cx,cy,rx,ry[:label[:color]]"),
+    box: list[str] = typer.Option([], "--box", help="x1,y1,x2,y2[:label[:color]]"),
+    arrow: list[str] = typer.Option([], "--arrow", help="tail_x,tail_y,tip_x,tip_y[:label[:color]]"),
+    caliper: list[str] = typer.Option([], "--caliper", help="x1,y1,x2,y2[:label[:color]]"),
+    label: list[str] = typer.Option([], "--label", help="x,y,text[:color]"),
+    cite_id: Optional[str] = typer.Option(None, "--id", help="Optional citation badge ID, e.g. C1."),
+    pad: float = typer.Option(3.5, "--pad", help="Auto-crop padding multiplier around cited target(s)."),
+    inset: bool = typer.Option(True, "--inset/--no-inset", help="Include full-frame overview locator panel."),
+    scale_bar_mm: Optional[float] = typer.Option(None, "--scale-bar-mm", help="Draw mm scale bar."),
+    cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
+) -> None:
+    """Render an auto-cropped visual citation figure with an overview locator panel."""
+    specs: list[AnnotationSpec] = []
+    for item in circle:
+        nums, text, color = _split_coords_label_color(item, 3)
+        specs.append(AnnotationSpec(kind="circle", points=[(nums[0], nums[1])], radius=nums[2], text=text, color=color))
+    for item in ellipse:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="ellipse", points=[(nums[0], nums[1])], rx=nums[2], ry=nums[3], text=text, color=color))
+    for item in box:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="box", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in arrow:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="arrow", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in caliper:
+        nums, text, color = _split_coords_label_color(item, 4)
+        specs.append(AnnotationSpec(kind="caliper", points=[(nums[0], nums[1]), (nums[2], nums[3])], text=text, color=color))
+    for item in label:
+        parts = item.split(",", 2)
+        if len(parts) < 3:
+            raise typer.BadParameter(f"--label must be x,y,text[:color] (got {item!r})")
+        lx, ly = float(parts[0].strip()), float(parts[1].strip())
+        rest = parts[2]
+        text_val, color = rest, "#00E5FF"
+        if ":" in rest:
+            maybe_t, maybe_c = rest.rsplit(":", 1)
+            try:
+                ImageColor.getrgb(maybe_c.strip())
+                text_val, color = maybe_t, maybe_c.strip()
+            except ValueError:
+                pass
+        specs.append(AnnotationSpec(kind="label", points=[(lx, ly)], text=text_val.strip(), color=color))
+
+    loaded = load_dicom_view(dcm_path, cache_dir=cache_dir)
+    params = RenderParams(
+        crop=_parse_crop(crop),
+        window_center=wc,
+        window_width=ww,
+        pmin=pmin,
+        pmax=pmax,
+        preset=preset,
+        clahe_clip=clahe,
+        gamma=gamma,
+        invert=invert,
+        zoom=zoom,
+        grid=False,
+    )
+    res = render_citation_figure(
+        loaded,
+        out,
+        params,
+        specs,
+        pad_scale=pad,
+        inset=inset,
+        scale_bar_mm=scale_bar_mm,
+        cite_id=cite_id,
     )
     _json_out(asdict(res))
 

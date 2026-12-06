@@ -210,7 +210,8 @@ def render_annotated_figure(
             x2 = w * ss - margin_x
             x1 = x2 - bar_px
             y_bar = h * ss - margin_y
-            draw.line([(x1, y_bar), (x2, y_bar)], fill=(255, 255, 255, 240), width=3 * ss)
+            draw.line([(x1 - 2 * ss, y_bar), (x2 + 2 * ss, y_bar)], fill=(12, 16, 22, 230), width=7 * ss)
+            draw.line([(x1, y_bar), (x2, y_bar)], fill=(255, 255, 255, 245), width=3 * ss)
             suffix = "*" if view.meta.spacing.source == "ImagerPixelSpacing" else ""
             _draw_pill(
                 draw,
@@ -275,3 +276,123 @@ def render_side_by_side(panels: list[tuple[Path, str]], output_path: Path) -> Pa
 
     canvas.save(output_path, format="PNG", compress_level=6)
     return output_path
+
+
+def _auto_crop_for_annotations(
+    annotations: list[AnnotationSpec],
+    width: int,
+    height: int,
+    pad_scale: float = 3.5,
+) -> CropBox:
+    xs: list[float] = []
+    ys: list[float] = []
+    for ann in annotations:
+        for px, py in ann.points:
+            if ann.kind == "circle" and ann.radius is not None:
+                xs.extend([px - ann.radius, px + ann.radius])
+                ys.extend([py - ann.radius, py + ann.radius])
+            elif ann.kind == "ellipse" and ann.rx is not None and ann.ry is not None:
+                xs.extend([px - ann.rx, px + ann.rx])
+                ys.extend([py - ann.ry, py + ann.ry])
+            else:
+                xs.append(px)
+                ys.append(py)
+
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    cx = (min_x + max_x) / 2.0
+    cy = (min_y + max_y) / 2.0
+    span_w = max(max_x - min_x, 60.0) * pad_scale
+    span_h = max(max_y - min_y, 60.0) * pad_scale
+    target_w = min(float(width), max(span_w, 220.0))
+    target_h = min(float(height), max(span_h, 220.0))
+
+    x0 = int(round(max(0.0, min(cx - target_w / 2.0, width - target_w))))
+    y0 = int(round(max(0.0, min(cy - target_h / 2.0, height - target_h))))
+    return CropBox(x=x0, y=y0, w=int(round(target_w)), h=int(round(target_h)))
+
+
+def render_citation_figure(
+    view: LoadedView,
+    output_path: Path,
+    params: RenderParams,
+    targets: list[AnnotationSpec],
+    *,
+    pad_scale: float = 3.5,
+    inset: bool = True,
+    scale_bar_mm: float | None = None,
+    cite_id: str | None = None,
+) -> RenderResult:
+    """Render an auto-cropped citation figure with an optional full-frame overview locator panel."""
+    if not targets:
+        raise ValueError("At least one annotation target is required for a citation figure.")
+    for ann in targets:
+        _validate_annotation(ann)
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    crop = params.crop or _auto_crop_for_annotations(targets, view.meta.width, view.meta.height, pad_scale=pad_scale)
+    detail_params = replace(params, crop=crop, grid=False)
+    badge = f"[{cite_id}]" if cite_id else None
+
+    if not inset:
+        return render_annotated_figure(
+            view,
+            output_path,
+            detail_params,
+            targets,
+            scale_bar_mm=scale_bar_mm,
+            title=badge,
+        )
+
+    tmp_detail = output_path.parent / f".tmp_detail_{output_path.name}"
+    tmp_overview = output_path.parent / f".tmp_overview_{output_path.name}"
+    try:
+        detail_res = render_annotated_figure(
+            view,
+            tmp_detail,
+            detail_params,
+            targets,
+            scale_bar_mm=scale_bar_mm,
+            title=badge,
+        )
+        locator_box = AnnotationSpec(
+            kind="box",
+            points=[
+                (float(detail_res.source_crop.x), float(detail_res.source_crop.y)),
+                (
+                    float(detail_res.source_crop.x + detail_res.source_crop.w),
+                    float(detail_res.source_crop.y + detail_res.source_crop.h),
+                ),
+            ],
+            text=badge,
+            color="#00E5FF",
+            thickness=4,
+        )
+        render_annotated_figure(
+            view,
+            tmp_overview,
+            RenderParams(preset="survey", max_dim=900, grid=False),
+            [locator_box],
+        )
+        detail_caption = f"Zoomed Detail [{cite_id}]" if cite_id else "Zoomed Detail"
+        render_side_by_side(
+            [(tmp_overview, f"Overview ({view.meta.view_name})"), (tmp_detail, detail_caption)],
+            output_path,
+        )
+        final_w, final_h = Image.open(output_path).size
+        return RenderResult(
+            output_path=output_path,
+            source_crop=detail_res.source_crop,
+            image_width=final_w,
+            image_height=final_h,
+            canvas_offset_x=0,
+            canvas_offset_y=0,
+            scale_x=detail_res.scale_x,
+            scale_y=detail_res.scale_y,
+            roi_stats=detail_res.roi_stats,
+        )
+    finally:
+        tmp_detail.unlink(missing_ok=True)
+        tmp_overview.unlink(missing_ok=True)

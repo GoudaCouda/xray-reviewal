@@ -6,13 +6,13 @@ import re
 from pathlib import Path
 
 import markdown
-from jinja2 import Template
+from jinja2 import Environment
 
 from xray_review.models import ViewMetadata
 
 _IMG_SRC_RE = re.compile(r'(<img\b[^>]*\bsrc=)(["\'])([^"\']+)\2', re.IGNORECASE)
 
-_HTML_TEMPLATE = Template("""<!DOCTYPE html>
+_HTML_TEMPLATE = Environment(autoescape=True).from_string("""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />

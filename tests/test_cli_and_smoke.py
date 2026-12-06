@@ -125,3 +125,71 @@ def test_cli_rejects_partial_measure_flags(tmp_path):
         ["measure", str(dcm), "--p1", "10,10", "--p2", "20,10", "--vhs-long", "0,0,10,10", "--cache-dir", str(tmp_path / "c")],
     )
     assert r2.exit_code != 0
+
+
+def test_cli_sweep_measure_preview_cite_and_panel_commas(tmp_path):
+    from PIL import Image
+
+    study = tmp_path / "study"
+    arr = np.linspace(16000, 48000, 240 * 300, dtype=np.uint16).reshape(240, 300)
+    dcm = make_synthetic_dcm(study / "lat.dcm", arr)
+    cache = str(tmp_path / "cache")
+
+    r_ins = runner.invoke(app, ["inspect", str(study), "--out-dir", str(tmp_path / "ins"), "--cache-dir", cache])
+    assert r_ins.exit_code == 0, r_ins.output
+    survey_name = Path(json.loads(r_ins.stdout)["views"][0]["survey_png"]).name
+    assert not survey_name.startswith("01_01_")
+
+    sw_png = tmp_path / "sweep.png"
+    r_sw = runner.invoke(app, ["sweep", str(dcm), "--out", str(sw_png), "--crop", "20,20,120,100", "--cache-dir", cache])
+    assert r_sw.exit_code == 0, r_sw.output
+    assert sw_png.exists()
+
+    prev_png = tmp_path / "measure_prev.png"
+    r_mp = runner.invoke(
+        app,
+        ["measure", str(dcm), "--p1", "40,40", "--p2", "120,40", "--preview", str(prev_png), "--cache-dir", cache],
+    )
+    assert r_mp.exit_code == 0, r_mp.output
+    assert Path(json.loads(r_mp.stdout)["preview_png"]).exists()
+
+    cite_png = tmp_path / "cite_c1.png"
+    r_ct = runner.invoke(
+        app,
+        [
+            "cite",
+            str(dcm),
+            "--out",
+            str(cite_png),
+            "--circle",
+            "140,120,20:Finding:#FF3366",
+            "--id",
+            "C1",
+            "--scale-bar-mm",
+            "5",
+            "--cache-dir",
+            cache,
+        ],
+    )
+    assert r_ct.exit_code == 0, r_ct.output
+    assert cite_png.exists()
+
+    p1, p2 = tmp_path / "p1.png", tmp_path / "p2.png"
+    Image.new("RGB", (100, 100), (20, 20, 20)).save(p1)
+    Image.new("RGB", (100, 100), (60, 60, 60)).save(p2)
+    combo_png = tmp_path / "combo.png"
+    r_pan = runner.invoke(
+        app,
+        [
+            "annotate",
+            "--panel",
+            f"{p1}::View 1, Left",
+            "--panel",
+            f"{p2}::View 2, Right",
+            "--out",
+            str(combo_png),
+        ],
+    )
+    assert r_pan.exit_code == 0, r_pan.output
+    assert json.loads(r_pan.stdout)["panels"] == 2
+    assert combo_png.exists()

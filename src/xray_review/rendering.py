@@ -85,6 +85,15 @@ def _choose_grid_step(span: int) -> int:
     return 500
 
 
+def _load_grid_font(size: int = 14) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for name in ("arial.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
 def _add_coordinate_grid(
     rgb: np.ndarray,
     crop: CropBox,
@@ -92,8 +101,8 @@ def _add_coordinate_grid(
     scale_y: float,
     grid_step: int | None,
 ) -> tuple[np.ndarray, int, int]:
-    gutter_left = 56
-    gutter_top = 40
+    gutter_left = 64
+    gutter_top = 42
     h, w = rgb.shape[:2]
     canvas = Image.new("RGB", (w + gutter_left, h + gutter_top), (18, 22, 28))
     canvas.paste(Image.fromarray(rgb), (gutter_left, gutter_top))
@@ -101,7 +110,7 @@ def _add_coordinate_grid(
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     draw_ov = ImageDraw.Draw(overlay)
     draw = ImageDraw.Draw(canvas)
-    font = ImageFont.load_default()
+    font = _load_grid_font(14)
 
     step = grid_step or _choose_grid_step(max(crop.w, crop.h))
 
@@ -111,8 +120,8 @@ def _add_coordinate_grid(
         cx = int(round(gutter_left + (sx - crop.x) * scale_x))
         if gutter_left <= cx < canvas.width:
             draw_ov.line([(cx, gutter_top), (cx, canvas.height)], fill=(0, 229, 255, 70), width=1)
-            draw.line([(cx, gutter_top - 6), (cx, gutter_top)], fill=(0, 229, 255), width=1)
-            draw.text((cx + 2, 12), str(sx), fill=(220, 240, 255), font=font)
+            draw.line([(cx, gutter_top - 7), (cx, gutter_top)], fill=(0, 229, 255), width=2)
+            draw.text((cx + 3, 12), str(sx), fill=(225, 242, 255), font=font)
 
     # Horizontal lines (Y source coordinates)
     first_y = ((crop.y + step - 1) // step) * step
@@ -120,10 +129,10 @@ def _add_coordinate_grid(
         cy = int(round(gutter_top + (sy - crop.y) * scale_y))
         if gutter_top <= cy < canvas.height:
             draw_ov.line([(gutter_left, cy), (canvas.width, cy)], fill=(0, 229, 255, 70), width=1)
-            draw.line([(gutter_left - 6, cy), (gutter_left, cy)], fill=(0, 229, 255), width=1)
-            draw.text((6, max(gutter_top, cy - 6)), str(sy), fill=(220, 240, 255), font=font)
+            draw.line([(gutter_left - 7, cy), (gutter_left, cy)], fill=(0, 229, 255), width=2)
+            draw.text((6, max(gutter_top, cy - 8)), str(sy), fill=(225, 242, 255), font=font)
 
-    draw.text((4, 4), "x/y", fill=(0, 229, 255), font=font)
+    draw.text((6, 10), "x/y", fill=(0, 229, 255), font=font)
     composited = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
     return np.asarray(composited), gutter_left, gutter_top
 
@@ -223,4 +232,85 @@ def render_dicom_view(
         scale_x=scale_x,
         scale_y=scale_y,
         roi_stats=roi_stats,
+    )
+
+
+def render_window_sweep(
+    view: LoadedView,
+    output_path: Path,
+    *,
+    crop: CropBox | None = None,
+    clahe_clip: float = 0.0,
+    zoom: float = 1.0,
+    max_dim: int | None = 1100,
+    grid: bool = True,
+    grid_step: int | None = None,
+) -> RenderResult:
+    """Render a 2x2 multi-window contact sheet (soft_tissue, lung, bone, inverted) from 16-bit source."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    configs: list[tuple[str, RenderParams]] = [
+        (
+            "Soft Tissue",
+            RenderParams(crop=crop, preset="soft_tissue", clahe_clip=clahe_clip, zoom=zoom, max_dim=max_dim, grid=grid, grid_step=grid_step),
+        ),
+        (
+            "Lung",
+            RenderParams(crop=crop, preset="lung", clahe_clip=clahe_clip, zoom=zoom, max_dim=max_dim, grid=grid, grid_step=grid_step),
+        ),
+        (
+            "Bone",
+            RenderParams(crop=crop, preset="bone", clahe_clip=clahe_clip, zoom=zoom, max_dim=max_dim, grid=grid, grid_step=grid_step),
+        ),
+        (
+            "Inverted (Bone-Black)",
+            RenderParams(crop=crop, preset="soft_tissue", clahe_clip=clahe_clip, invert=True, zoom=zoom, max_dim=max_dim, grid=grid, grid_step=grid_step),
+        ),
+    ]
+
+    tiles: list[tuple[str, Image.Image]] = []
+    first_crop: CropBox | None = None
+    first_stats: ROIStats | None = None
+    first_sx = 1.0
+    first_sy = 1.0
+
+    for label, params in configs:
+        rgb, c_crop, stats, sx, sy = render_view_to_array(view, params)
+        if first_crop is None:
+            first_crop, first_stats, first_sx, first_sy = c_crop, stats, sx, sy
+        if grid:
+            rgb, _, _ = _add_coordinate_grid(rgb, c_crop, sx, sy, grid_step)
+        tiles.append((label, Image.fromarray(rgb)))
+
+    tile_w = max(im.width for _, im in tiles)
+    tile_h = max(im.height for _, im in tiles)
+    gap = 12
+    header_h = 30
+    font = _load_grid_font(15)
+
+    canvas_w = gap * 3 + tile_w * 2
+    canvas_h = gap * 3 + (tile_h + header_h) * 2
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (14, 18, 24))
+    draw = ImageDraw.Draw(canvas)
+
+    for idx, (label, im) in enumerate(tiles):
+        row, col = divmod(idx, 2)
+        x0 = gap + col * (tile_w + gap)
+        y0 = gap + row * (tile_h + header_h + gap)
+        draw.text((x0 + 4, y0 + 6), label, fill=(230, 242, 255), font=font)
+        canvas.paste(im, (x0, y0 + header_h))
+
+    canvas.save(output_path, format="PNG", compress_level=6)
+    assert first_crop is not None and first_stats is not None
+    return RenderResult(
+        output_path=output_path,
+        source_crop=first_crop,
+        image_width=canvas.width,
+        image_height=canvas.height,
+        canvas_offset_x=0,
+        canvas_offset_y=0,
+        scale_x=first_sx,
+        scale_y=first_sy,
+        roi_stats=first_stats,
     )
