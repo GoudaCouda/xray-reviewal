@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional
 import typer
 from PIL import ImageColor
 
-from xray_review.agent_runner import ReviewRunConfig, run_api_review
+from xray_review.agent_runner import ReviewRunConfig, run_api_review, run_dual_read_review
 from xray_review.annotations import (
     _auto_crop_for_annotations,
     render_annotated_figure,
@@ -622,6 +622,11 @@ def review_cmd(
         None, "--session-dir", help="Working renders directory (default: sessions/<study>)."
     ),
     image_detail: Literal["auto", "low", "high"] = typer.Option("high", "--image-detail", help="Vision detail level."),
+    dual_read: bool = typer.Option(
+        False,
+        "--dual-read",
+        help="Run 2 blind parallel readers + 1 neutral inconsistency follow-up + final citation synthesis.",
+    ),
     prompt: Optional[str] = typer.Option(None, "--prompt", help="Optional extra instructions for the review."),
     cache_dir: Path = typer.Option(Path(".xray_cache"), "--cache-dir", help="16-bit pixel cache directory."),
 ) -> None:
@@ -648,5 +653,5 @@ def review_cmd(
         image_detail=image_detail,
         prompt_extra=prompt,
     )
-    res = run_api_review(cfg)
+    res = run_dual_read_review(cfg) if dual_read else run_api_review(cfg)
     _json_out(asdict(res))

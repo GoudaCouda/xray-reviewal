@@ -6,7 +6,8 @@ import mimetypes
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -344,10 +345,12 @@ def _execute_tool(
     cfg: ReviewRunConfig,
     allowed_charts: set[Path],
     state: dict[str, Any],
+    *,
+    figures_root: Path | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, Path]]]:
     work_dir = cfg.session_dir / "work"
     survey_dir = cfg.session_dir / "survey"
-    figures_dir = cfg.out_dir / "figures"
+    figures_dir = figures_root if figures_root is not None else (cfg.out_dir / "figures")
     images_to_attach: list[tuple[str, Path]] = []
 
     if name == "inspect_study":
@@ -619,35 +622,37 @@ def _execute_tool(
     raise ValueError(f"Unknown tool: {name}")
 
 
-def run_api_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> ReviewRunResult:
-    """Run an uncapped iterative X-ray review loop against OpenAI or any OpenAI-compatible API."""
-    if client is None:
-        api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            raise ValueError("Missing API key. Pass --api-key or set OPENAI_API_KEY.")
-        base_url = cfg.base_url or os.environ.get("OPENAI_BASE_URL")
-        client = OpenAI(api_key=api_key, base_url=base_url)
+def _resolve_client(cfg: ReviewRunConfig, client: Any | None) -> Any:
+    if client is not None:
+        return client
+    api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise ValueError("Missing API key. Pass --api-key or set OPENAI_API_KEY.")
+    base_url = cfg.base_url or os.environ.get("OPENAI_BASE_URL")
+    return OpenAI(api_key=api_key, base_url=base_url)
 
-    cfg.out_dir.mkdir(parents=True, exist_ok=True)
-    cfg.session_dir.mkdir(parents=True, exist_ok=True)
 
-    user_prompt = (
-        f"Conduct a thorough, iterative 16-bit radiographic review of the DICOM study at `{cfg.study_path}`. "
-        f"Start by calling `inspect_study`, then systematically examine all views with crops, multi-window sweeps, "
-        f"calibrated measurements/VHS previews, and visually verified citation/annotated figures before calling "
-        f"`write_and_compile_report`."
-    )
-    if cfg.prompt_extra:
-        user_prompt += f"\n\nAdditional instructions: {cfg.prompt_extra}"
+def _add_usage(totals: dict[str, int], resp: Any) -> None:
+    usage = getattr(resp, "usage", None)
+    if usage is not None:
+        totals["prompt_tokens"] += int(getattr(usage, "prompt_tokens", 0) or 0)
+        totals["completion_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
+        totals["total_tokens"] += int(getattr(usage, "total_tokens", 0) or 0)
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
-    tools = _tool_schemas()
-    allowed_charts: set[Path] = set()
-    state: dict[str, Any] = {"report_md": None, "report_html": None}
+
+def _run_agent_loop(
+    client: Any,
+    cfg: ReviewRunConfig,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    allowed_charts: set[Path],
+    state: dict[str, Any],
+    *,
+    figures_root: Path | None = None,
+    log_prefix: str = "",
+) -> tuple[str, int, dict[str, int], list[tuple[str, Path]]]:
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    produced_citations: list[tuple[str, Path]] = []
     turns = 0
 
     while True:
@@ -661,10 +666,7 @@ def run_api_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> Review
             req_kwargs["reasoning_effort"] = cfg.reasoning_effort
 
         resp = client.chat.completions.create(**req_kwargs)
-        if getattr(resp, "usage", None) is not None:
-            usage_totals["prompt_tokens"] += int(getattr(resp.usage, "prompt_tokens", 0) or 0)
-            usage_totals["completion_tokens"] += int(getattr(resp.usage, "completion_tokens", 0) or 0)
-            usage_totals["total_tokens"] += int(getattr(resp.usage, "total_tokens", 0) or 0)
+        _add_usage(usage_totals, resp)
 
         msg = resp.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None) or []
@@ -683,25 +685,28 @@ def run_api_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> Review
 
         if not tool_calls:
             print(
-                f"[turn {turns}] finished (total_tokens={usage_totals['total_tokens']})",
+                f"[{log_prefix}turn {turns}] finished (total_tokens={usage_totals['total_tokens']})",
                 file=sys.stderr,
             )
-            return ReviewRunResult(
-                report_md=state["report_md"],
-                report_html=state["report_html"],
-                final_message=msg.content or "",
-                turns=turns,
-                usage=usage_totals,
-            )
+            return msg.content or "", turns, usage_totals, produced_citations
 
         pending_images: list[tuple[str, Path]] = []
         for tc in tool_calls:
             fn_name = tc.function.name
             try:
                 fn_args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                print(f"[turn {turns}] tool={fn_name}", file=sys.stderr)
-                result_obj, imgs = _execute_tool(fn_name, fn_args, cfg, allowed_charts, state)
+                print(f"[{log_prefix}turn {turns}] tool={fn_name}", file=sys.stderr)
+                result_obj, imgs = _execute_tool(
+                    fn_name,
+                    fn_args,
+                    cfg,
+                    allowed_charts,
+                    state,
+                    figures_root=figures_root,
+                )
                 pending_images.extend(imgs)
+                if fn_name in ("cite_finding", "annotate_view"):
+                    produced_citations.extend(imgs)
             except Exception as exc:
                 result_obj = {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -726,3 +731,249 @@ def run_api_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> Review
                     }
                 )
             messages.append({"role": "user", "content": content_parts})
+
+
+def run_api_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> ReviewRunResult:
+    """Run an uncapped iterative X-ray review loop against OpenAI or any OpenAI-compatible API."""
+    client = _resolve_client(cfg, client)
+    cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    cfg.session_dir.mkdir(parents=True, exist_ok=True)
+
+    user_prompt = (
+        f"Conduct a thorough, iterative 16-bit radiographic review of the DICOM study at `{cfg.study_path}`. "
+        f"Start by calling `inspect_study`, then systematically examine all views with crops, multi-window sweeps, "
+        f"calibrated measurements/VHS previews, and visually verified citation/annotated figures before calling "
+        f"`write_and_compile_report`."
+    )
+    if cfg.prompt_extra:
+        user_prompt += f"\n\nAdditional instructions: {cfg.prompt_extra}"
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    allowed_charts: set[Path] = set()
+    state: dict[str, Any] = {"report_md": None, "report_html": None}
+    final_msg, turns, usage_totals, _ = _run_agent_loop(
+        client, cfg, messages, _tool_schemas(), allowed_charts, state
+    )
+    return ReviewRunResult(
+        report_md=state["report_md"],
+        report_html=state["report_html"],
+        final_message=final_msg,
+        turns=turns,
+        usage=usage_totals,
+    )
+
+
+def _extract_inconsistencies(
+    client: Any,
+    cfg: ReviewRunConfig,
+    summary_a: str,
+    summary_b: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    prompt = (
+        "Compare these two independent blind radiographic reads and list ONLY meaningful inconsistencies "
+        "(findings noted by one read and not the other, or regions interpreted differently). "
+        "Keep every item strictly neutral—do NOT reveal which reader said what or their confidence level. "
+        "Return ONLY a JSON array of objects with keys `region`, `coords`, and `question` (or `[]` if none).\n\n"
+        f"--- Read 1 ---\n{summary_a}\n\n--- Read 2 ---\n{summary_b}"
+    )
+    req_kwargs: dict[str, Any] = {
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": "You neutrally extract divergent regions between two independent reads as JSON."},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if cfg.reasoning_effort:
+        req_kwargs["reasoning_effort"] = cfg.reasoning_effort
+
+    resp = client.chat.completions.create(**req_kwargs)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    _add_usage(usage, resp)
+    raw = (resp.choices[0].message.content or "[]").strip()
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    if not match:
+        return [], usage
+    try:
+        parsed = json.loads(match.group(0))
+        return (parsed if isinstance(parsed, list) else []), usage
+    except json.JSONDecodeError:
+        return [], usage
+
+
+def run_dual_read_review(cfg: ReviewRunConfig, *, client: Any | None = None) -> ReviewRunResult:
+    """Run two blind parallel readers, a 1-round neutral inconsistency follow-up, and final citation synthesis."""
+    client = _resolve_client(cfg, client)
+    cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    cfg.session_dir.mkdir(parents=True, exist_ok=True)
+
+    reader_tools = [t for t in _tool_schemas() if t["function"]["name"] != "write_and_compile_report"]
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    total_turns = 0
+
+    def _merge_usage(u: dict[str, int]) -> None:
+        for k in total_usage:
+            total_usage[k] += u.get(k, 0)
+
+    def _start_reader(label: str, lens_hint: str) -> dict[str, Any]:
+        sub_dir = cfg.session_dir / label
+        sub_cfg = replace(cfg, session_dir=sub_dir)
+        sub_cfg.session_dir.mkdir(parents=True, exist_ok=True)
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": (
+                    f"Perform an independent blind 16-bit radiographic read of `{cfg.study_path}`. "
+                    f"{lens_hint} Report your observations with exact source `(x, y)` coordinates, measurements, "
+                    f"and open uncertainties. Do not compile a final HTML report."
+                ),
+            },
+        ]
+        charts: set[Path] = set()
+        st: dict[str, Any] = {}
+        summary, turns, usage, _ = _run_agent_loop(
+            client,
+            sub_cfg,
+            msgs,
+            reader_tools,
+            charts,
+            st,
+            figures_root=sub_dir / "citations",
+            log_prefix=f"{label}:",
+        )
+        return {
+            "label": label,
+            "cfg": sub_cfg,
+            "messages": msgs,
+            "charts": charts,
+            "state": st,
+            "stage1": summary,
+            "stage2": "",
+            "citations": [],
+            "turns": turns,
+            "usage": usage,
+        }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(
+            _start_reader,
+            "reader_a",
+            "Start with `inspect_study` and explore across standard survey, lung, bone, and multi-window sweeps.",
+        )
+        fut_b = pool.submit(
+            _start_reader,
+            "reader_b",
+            "Start with `inspect_study` and lean into overlapping foreground `tile_view`, `mediastinum`, `soft_tissue`, and inverted passes.",
+        )
+        ra = fut_a.result()
+        rb = fut_b.result()
+
+    total_turns += ra["turns"] + rb["turns"]
+    _merge_usage(ra["usage"])
+    _merge_usage(rb["usage"])
+
+    inconsistencies, ext_usage = _extract_inconsistencies(client, cfg, ra["stage1"], rb["stage1"])
+    total_turns += 1
+    _merge_usage(ext_usage)
+
+    if inconsistencies:
+        inc_json = json.dumps(inconsistencies, indent=2)
+        followup_prompt = (
+            "The following regions had inconsistencies across independent reads (framed neutrally):\n"
+            f"```json\n{inc_json}\n```\n"
+            "For each region, re-examine the 16-bit data, generate a visual reference via `cite_finding` "
+            "(and `compare_rois` if helpful), and explain both the visual cues that support your current "
+            "hypothesis and the cues that support alternative interpretations. Treat visual cues as supporting "
+            "evidence for judgment calls rather than absolute proof, and state whether you revise or stand by your read."
+        )
+
+        def _run_followup(r: dict[str, Any]) -> None:
+            r["messages"].append({"role": "user", "content": followup_prompt})
+            s2, t2, u2, cits = _run_agent_loop(
+                client,
+                r["cfg"],
+                r["messages"],
+                reader_tools,
+                r["charts"],
+                r["state"],
+                figures_root=r["cfg"].session_dir / "citations",
+                log_prefix=f"{r['label']}:followup:",
+            )
+            r["stage2"] = s2
+            r["citations"] = cits
+            r["turns2"] = t2
+            r["usage2"] = u2
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(_run_followup, ra)
+            fb = pool.submit(_run_followup, rb)
+            fa.result()
+            fb.result()
+
+        total_turns += ra.get("turns2", 0) + rb.get("turns2", 0)
+        _merge_usage(ra.get("usage2", {}))
+        _merge_usage(rb.get("usage2", {}))
+
+    # Stage 3: Main Agent reviews both readers' notes + Stage 2 visual citations and synthesizes the final report
+    synth_system = (
+        _SYSTEM_PROMPT
+        + "\nRole: Final Synthesizer. You are reviewing two independent blind reads plus their neutral "
+        "inconsistency follow-ups and visual citations. Treat agreement as a converging data point and "
+        "remaining splits as open judgment calls/competing hypotheses supported by visual cues (never absolute proof). "
+        "Inspect the attached citations (and pull any additional views if helpful), create clean final figures in "
+        "`figures/`, and compile `report.md` and `report.html` via `write_and_compile_report`."
+    )
+    synth_text = (
+        f"Synthesize the final radiographic report for `{cfg.study_path}` from the two independent reads below.\n\n"
+        f"## Reader A — Blind Read\n{ra['stage1']}\n\n"
+        f"## Reader B — Blind Read\n{rb['stage1']}\n\n"
+    )
+    if inconsistencies:
+        synth_text += (
+            f"## Neutral Inconsistencies Checked\n```json\n{json.dumps(inconsistencies, indent=2)}\n```\n\n"
+            f"## Reader A — Inconsistency Follow-Up\n{ra['stage2']}\n\n"
+            f"## Reader B — Inconsistency Follow-Up\n{rb['stage2']}\n"
+        )
+    if cfg.prompt_extra:
+        synth_text += f"\nAdditional instructions: {cfg.prompt_extra}\n"
+
+    synth_user_parts: list[dict[str, Any]] = [{"type": "text", "text": synth_text}]
+    for r in (ra, rb):
+        for caption, img_path in r["citations"]:
+            if img_path.is_file():
+                synth_user_parts.append({"type": "text", "text": f"{r['label']} citation: {caption}"})
+                synth_user_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _encode_image_data_url(img_path), "detail": cfg.image_detail},
+                    }
+                )
+
+    synth_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": synth_system},
+        {"role": "user", "content": synth_user_parts},
+    ]
+    synth_charts = ra["charts"] | rb["charts"]
+    synth_state: dict[str, Any] = {"report_md": None, "report_html": None}
+    final_msg, m_turns, m_usage, _ = _run_agent_loop(
+        client,
+        cfg,
+        synth_messages,
+        _tool_schemas(),
+        synth_charts,
+        synth_state,
+        log_prefix="synthesizer:",
+    )
+    total_turns += m_turns
+    _merge_usage(m_usage)
+
+    return ReviewRunResult(
+        report_md=synth_state["report_md"],
+        report_html=synth_state["report_html"],
+        final_message=final_msg,
+        turns=total_turns,
+        usage=total_usage,
+    )

@@ -160,3 +160,110 @@ def test_cli_review_requires_api_key(tmp_path, monkeypatch):
     r = runner.invoke(app, ["review", str(study)])
     assert r.exit_code != 0
     assert "api key" in r.output.lower() or "openai_api_key" in r.output.lower()
+
+
+def test_run_dual_read_review_parallel_followup_and_adjudication(tmp_path):
+    import threading
+    from xray_review.agent_runner import run_dual_read_review
+
+    study = tmp_path / "study"
+    arr = np.linspace(16000, 48000, 200 * 240, dtype=np.uint16).reshape(200, 240)
+    dcm = make_synthetic_dcm(study / "lat.dcm", arr)
+
+    lock = threading.Lock()
+    recorded_calls: list[list[dict]] = []
+
+    def _smart_create(**kwargs):
+        msgs = list(kwargs["messages"])
+        with lock:
+            recorded_calls.append(msgs)
+        sys_text = msgs[0]["content"]
+        last_user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
+        last_user_str = last_user if isinstance(last_user, str) else json.dumps(last_user)
+        has_tool_result = any(m["role"] == "tool" for m in msgs)
+
+        # Inconsistency extractor (no tools passed)
+        if "tools" not in kwargs or not kwargs["tools"]:
+            return _make_fake_response(
+                content=json.dumps(
+                    [{"region": "cranial thorax", "coords": "100,100", "question": "Opacity vs overlap"}]
+                )
+            )
+
+        # Stage 3 Main Agent
+        if "Final Synthesizer" in sys_text:
+            if not has_tool_result:
+                return _make_fake_response(
+                    tool_calls=[
+                        (
+                            "m1",
+                            "cite_finding",
+                            {
+                                "dcm_path": str(dcm),
+                                "filename": "fig_final.png",
+                                "cite_id": "C1",
+                                "targets": [{"kind": "circle", "points": [[100, 100]], "radius": 20, "text": "Region"}],
+                            },
+                        )
+                    ]
+                )
+            if not any(m["role"] == "tool" and "html_path" in m["content"] for m in msgs):
+                return _make_fake_response(
+                    tool_calls=[
+                        (
+                            "m2",
+                            "write_and_compile_report",
+                            {"markdown": "# Dual-Read Report\n\n![C1](figures/fig_final.png)\n", "title": "Dual"},
+                        )
+                    ]
+                )
+            return _make_fake_response(content="Dual-read synthesis complete.")
+
+        # Stage 2 Follow-up on Readers A & B
+        if "inconsistenc" in last_user_str.lower():
+            if not any(m["role"] == "tool" and "cite_followup" in m["content"] for m in msgs):
+                return _make_fake_response(
+                    tool_calls=[
+                        (
+                            "f1",
+                            "cite_finding",
+                            {
+                                "dcm_path": str(dcm),
+                                "filename": "cite_followup.png",
+                                "targets": [{"kind": "circle", "points": [[100, 100]], "radius": 20, "text": "Evidence"}],
+                            },
+                        )
+                    ]
+                )
+            return _make_fake_response(content="Cited supporting and opposing visual cues for cranial thorax.")
+
+        # Stage 1 Blind Readers A & B
+        if not has_tool_result:
+            return _make_fake_response(tool_calls=[("s1", "inspect_study", {})])
+        return _make_fake_response(content="Independent blind read summary with (100, 100) observation.")
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_smart_create)))
+    cfg = ReviewRunConfig(
+        study_path=study,
+        out_dir=tmp_path / "report",
+        session_dir=tmp_path / "session",
+        cache_dir=tmp_path / "cache",
+        model="gpt-4o",
+    )
+    res = run_dual_read_review(cfg, client=fake_client)
+
+    assert res.report_md is not None and res.report_md.is_file()
+    assert res.report_html is not None and res.report_html.is_file()
+    assert res.turns >= 8  # Stage 1 (A+B) + extractor + Stage 2 (A+B) + Stage 3 (Main)
+    assert res.usage["total_tokens"] == res.turns * 140
+    # Main Agent's initial prompt must include attached base64 citation PNGs from Stage 2 readers
+    main_calls = [c for c in recorded_calls if "Final Synthesizer" in c[0]["content"]]
+    assert main_calls
+    main_init_imgs = [
+        part["image_url"]["url"]
+        for m in main_calls[0]
+        if m.get("role") == "user" and isinstance(m.get("content"), list)
+        for part in m["content"]
+        if part.get("type") == "image_url"
+    ]
+    assert len(main_init_imgs) >= 2 and all(u.startswith("data:image/png;base64,") for u in main_init_imgs)
